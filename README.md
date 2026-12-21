@@ -4,6 +4,46 @@ A terminal extension for Pi. It runs inside Pi and uses Pi's model registry and 
 
 ## Install
 
+### 1. Install Pi
+
+Choose **one** row. If `pi --version` already works, skip to step 2. For npm, pnpm, Yarn Classic and Bun, check that `node --version` reports Node.js 22.19 or later. These commands pin Pi 1.5.2, the version tested with this extension. Homebrew and Nix track their current releases.
+
+| Package manager | Run in your terminal |
+| --- | --- |
+| [npm](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/quickstart.md) | `npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.5.2` |
+| [pnpm](https://pnpm.io/cli/add) | `pnpm add -g @earendil-works/pi-coding-agent@1.5.2` |
+| [Yarn Classic (1.x)](https://classic.yarnpkg.com/lang/en/docs/cli/global/) | `yarn global add @earendil-works/pi-coding-agent@1.5.2 --ignore-scripts` |
+| [Bun](https://bun.com/docs/pm/cli/add) | `bun add -g @earendil-works/pi-coding-agent@1.5.2` |
+| [Homebrew](https://formulae.brew.sh/formula/pi-coding-agent) | `brew install pi-coding-agent` |
+| [Nix](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/quickstart.md) | `nix profile add github:earendil-works/pi/stable` |
+
+If you do not have Node.js yet, the [official Pi installer](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/quickstart.md) can set it up on macOS or Linux.
+
+```sh
+curl -fsSL https://pi.dev/install.sh | sh
+```
+
+### 2. Check the prerequisites
+
+Run these commands in the terminal where you will use Pi. Pi uses Git to clone this extension and npm by default to install Git package dependencies. The extension requires Python 3.9+ and an OS sandbox on macOS or Linux.
+
+```sh
+pi --version
+git --version
+npm --version
+python3 --version
+```
+
+### 3. Install the extension
+
+For a separate profile, set `PI_CODING_AGENT_DIR` to a new private directory before both commands. Repeat this export in each new terminal before you run any `pi` command for that profile.
+
+```sh
+export PI_CODING_AGENT_DIR="$HOME/.pi/codex-style"
+```
+
+In the same terminal, change to your project folder. The following [Pi package commands](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md) are the same for every installation method.
+
 Use a clean Pi profile. The extension manages the active tool list and overrides the seven file and shell tools. Do not install a second copy of SoL-Pi in this profile.
 
 ```sh
@@ -11,9 +51,13 @@ pi install git:github.com/JunseokLee3609/pi_extention_codexstyle
 pi
 ```
 
+### 4. Check the extension and sign in
+
+In the terminal, `pi list` should include `git:github.com/JunseokLee3609/pi_extention_codexstyle`. Inside Pi, run `/pi-permissions` to check the workspace path, permission mode and reviewer without sending a model request.
+
 Use `/login` in Pi and choose OpenAI Codex. The account needs access to `openai-codex/gpt-6-luna` for automatic review. Select the main model in Pi. The package does not install credentials or alter your model catalog.
 
-For a separate profile, set `PI_CODING_AGENT_DIR` to a new private directory before both commands. In `pi config`, disable the built-in Codemode entry if Pi reports a duplicate. This package registers Pi's Codemode with nested model access disabled. Restart Pi after changing extension settings.
+In `pi config`, disable the built-in Codemode entry if Pi reports a duplicate. This package registers Pi's Codemode with nested model access disabled. Restart Pi after changing extension settings.
 
 Tested on macOS with Pi 1.5.2, Node.js 26 and Python 3. The command sandbox requires macOS sandbox-exec or a compatible Linux isolation backend. Commands fail if isolation cannot be established.
 
