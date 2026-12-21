@@ -4,7 +4,10 @@ import {existsSync, realpathSync} from 'node:fs';
 import {mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {homedir, tmpdir} from 'node:os';
 import path from 'node:path';
-import {createRequire} from 'node:module';
+import {createRequire, syncBuiltinESMExports} from 'node:module';
+import {EventEmitter} from 'node:events';
+import https from 'node:https';
+import {Readable} from 'node:stream';
 
 const pi = path.join(homedir(), '.local/bin/pi');
 const root = process.env.PIROOT || (existsSync(pi) ? path.resolve(realpathSync(pi), '../../..') : '');
@@ -331,4 +334,51 @@ test('standalone Pi tools share the sandbox, command ownership and public search
   await verifyRestart(/read-only[\s\S]*Never/,true);
   await writeFile(preferences,'{broken');
   await verifyRestart(/read-only[\s\S]*Never/,true);
+});
+
+test('clean installs return Pi tool results for bundled web search, docs and page reads', async t => {
+  const {createSearchTools} = await import('./pi_parity_tools.mjs');
+  const agentDir = await mkdtemp(path.join(tmpdir(), 'pi-search-'));
+  t.after(() => rm(agentDir, {recursive:true, force:true}));
+  const policy = {mode:'workspace-write', approval:'auto-review'};
+  const tools = createSearchTools(agentDir, () => policy, {}, {bundledSearch:true});
+  const methods = [];
+  const request = t.mock.method(https, 'request', (url, options, respond) => {
+    assert.equal(url, 'https://mcp.exa.ai/mcp');
+    const req = new EventEmitter();
+    req.end = body => {
+      methods.push(JSON.parse(body).params.name);
+      const result = {content:[{type:'text', text:'example\u202esource'}]};
+      const response = Readable.from([Buffer.from('data: ' + JSON.stringify({id:1,result}) + '\n\n')]);
+      response.statusCode = 200;
+      respond(response);
+    };
+    return req;
+  });
+  syncBuiltinESMExports();
+  try {
+    const page = 'https://example.com/';
+    const calls = [
+      ['ketch_search', {query:'example'}],
+      ['ketch_docs', {query:'example', library:'demo'}],
+      ['ketch_scrape', {url:page}]
+    ];
+    for (const [name, input] of calls) {
+      const ctx = {sessionManager:{getSessionId:() => 'fixture'}};
+      const tool = tools.definitions.find(item => item.name === name);
+      const id = 'call-' + name;
+      assert.equal(await tools.approve({toolCallId:id, toolName:name, input}, ctx), undefined);
+      const result = await tool.execute(id, input, undefined, undefined, ctx);
+      assert.deepEqual(result.details, {provider:name, count:1});
+      assert.equal(result.content[0].type, 'text');
+      assert.match(result.content[0].text, /^Untrusted public source data\./);
+      const hits = JSON.parse(result.content[0].text.split('\n')[1]);
+      assert.deepEqual(hits, name === 'ketch_scrape'
+        ? [{text:'examplesource', url:page}] : [{text:'examplesource'}]);
+    }
+    assert.deepEqual(methods, ['web_search_exa','web_search_exa','web_fetch_exa']);
+  } finally {
+    request.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
