@@ -1,0 +1,22 @@
+{
+  "name": "pi-extension-codexstyle",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./pi-context/index.js"
+    ]
+  },
+  "description": "Workspace tools, scoped review, SoL-Pi and V2 compaction for standalone Pi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JunseokLee3609/pi_extention_codexstyle.git"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

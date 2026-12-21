@@ -1,0 +1,14 @@
+node_modules/
+.DS_Store
+*.log
+*.jsonl
+*.py[cod]
+__pycache__/
+.pi/
+.env*
+auth.json
+models.json
+settings.json
+sessions/
+*.pem
+*.key
