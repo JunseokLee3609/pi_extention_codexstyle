@@ -23,7 +23,7 @@ function describe(policy) {
   return [policy.cwd, policy.mode, approvals.get(policy.approval),
     policy.approval === 'auto-review'
       ? nameOf(policy.reviewer) + ' · ' + policy.reviewer.thinkingLevel
-      : 'AI review and public search off'].join('\n');
+      : 'AI review off'].join('\n');
 }
 
 async function choose(policy, ctx) {
@@ -36,7 +36,7 @@ async function choose(policy, ctx) {
   }
   if (field === fields[1]) {
     const choices = [...approvals.values()];
-    const selected = await ctx.ui.select('Approval policy · only Approve for me enables public search', choices);
+    const selected = await ctx.ui.select('Approval policy', choices);
     if (selected) return {...policy,approval:[...approvals.keys()][choices.indexOf(selected)]};
     return;
   }

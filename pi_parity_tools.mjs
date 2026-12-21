@@ -1,11 +1,11 @@
 import {fileURLToPath} from 'node:url';
 import {exaSearch} from './pi-context/public-search.mjs';
 import {execFile} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
-import {existsSync, lstatSync, mkdirSync} from 'node:fs';
+import {createHash, randomUUID} from 'node:crypto';
+import {existsSync, lstatSync} from 'node:fs';
 import {homedir} from 'node:os';
 import path from 'node:path';
-import {sensitiveReviewInput, serviceAllowed} from './pi_permission_review.mjs';
+import {isFullAccess, sensitiveReviewInput, serviceAllowed} from './pi_permission_review.mjs';
 // Native Pi APIs only. MCP provenance is checked, not inferred from its name.
 const resourceTools = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']);
 
@@ -56,7 +56,9 @@ function freezeArguments(args) {
 // assert that a connector is read-only or choose its own consent policy.
 export function mcpAction(tool, mode = 'auto') {
   if (!isMcpTool(tool)) throw new Error('Missing native MCP provenance.');
-  const flags = tool.annotations || {};
+  // Native MCP resource methods are reads. Tool calls without annotations
+  // use Codex's conservative defaults (rust-v0.171.0, mcp_tool_call.rs).
+  const flags = resourceTools.has(tool.name) ? {readOnlyHint:true} : tool.annotations || {};
   const readOnly = flags.readOnlyHint === true;
   const destructive = flags.destructiveHint !== false;
   const openWorld = flags.openWorldHint !== false;
@@ -65,28 +67,57 @@ export function mcpAction(tool, mode = 'auto') {
   return {readOnly, destructive, openWorld, needsReview};
 }
 
+export function mcpMode(policy,tool,serverName) {
+  if (policy.mcpUnavailable) return 'disabled';
+  const ns = tool?.namespace;
+  const server = serverName || ns?.aliases?.[0] || ns?.name?.slice(5);
+  const config = server && Object.hasOwn(policy.mcpServers || {},server)
+    ? policy.mcpServers[server] : undefined;
+  if (!config) return 'auto';
+  if (!config.enabled) return 'disabled';
+  if (resourceTools.has(tool.name)) return config.mode;
+  const prefix = ns?.name + '__';
+  if (!tool.name.startsWith(prefix)) return 'disabled';
+  const suffix = tool.name.slice(prefix.length);
+  const matches = name => name.replace(/[^a-zA-Z0-9_]/g,'_') === suffix;
+  if (config.deny.some(matches) || (config.allow && !config.allow.some(matches))) return 'disabled';
+  const rules = Object.keys(config.tools).filter(matches);
+  if (rules.length > 1) return 'prompt';
+  if (rules.length === 1) {
+    const rule = config.tools[rules[0]];
+    return rule === 'approve' && rules[0] !== suffix ? 'auto' : rule;
+  }
+  return config.mode;
+}
+
 export async function approveMcp(event,ctx,policy,permissions,getPolicy = () => policy,lookup) {
   const tool = lookup?.(event.toolName);
-  if (lookup && (!isMcpTool(tool) || tool.name !== event.toolName))
+  if (!isMcpTool(tool) || tool.name !== event.toolName ||
+      typeof event.toolCallId !== 'string' || !event.toolCallId.trim())
     return {block:true,reason:'The connected tool changed or is not registered.'};
-  const mode = policy.mcpApprovals?.[event.toolName] || 'auto';
+  const serverName = resourceTools.has(event.toolName) ? event.input?.server : undefined;
+  const mode = policy.mcpApprovals?.[event.toolName] ?? mcpMode(policy,tool,serverName);
+  if (mode === 'disabled') return {block:true,reason:'This MCP tool is disabled.'};
   if (!['auto','prompt','writes','approve'].includes(mode))
     return {block:true,reason:'Unknown MCP approval setting.'};
-  const traits = tool ? mcpAction(tool,mode) : undefined;
-  if (!serviceAllowed(policy,'mcp',event.toolName) || (!tool && policy.mode === 'workspace-write'))
+  const traits = mcpAction(tool,mode);
+  if (!serviceAllowed(policy,'mcp',event.toolName))
     return {block:true,reason:'MCP services require configured service permissions.'};
   const args = JSON.stringify(event.input ?? {});
   if (args.length > 16000 || sensitiveReviewInput(event.input))
     return {block:true,reason:'Unsafe or oversized MCP arguments. Use the service sign-in flow for credentials.'};
   const matches = boundRequest(event,ctx,getPolicy);
   const identity = item => JSON.stringify([item?.name,item?.sourceInfo?.path,item?.exposure,
-    item?.namespace?.name,item?.annotations,item?.parameters]);
+    item?.namespace?.name,item?.namespace?.aliases,item?.description,item?.annotations,item?.parameters]);
   const expected = identity(tool);
-  const valid = () => matches() && (!lookup || expected === identity(lookup(event.toolName)));
-  // An untyped legacy request has no independently verified server identity.
-  // It never inherits a grant from the automatic reviewer.
-  const service = {kind:'mcp',target:event.toolName, ...traits,requireConsent:!tool || mode === 'prompt'};
-  if (policy.approval === 'auto-review' || !traits || traits.needsReview || policy.approval === 'untrusted') {
+  const valid = () => matches() && expected === identity(lookup(event.toolName));
+  if (traits.needsReview && !isFullAccess(policy)) {
+    if (policy.approval === 'never')
+      return {block:true, reason:'This MCP call requires approval, but prompts are disabled.'};
+    const service = {kind:'mcp',target:event.toolName, ...traits};
+    if (mode === 'auto' && !resourceTools.has(tool.name)) {
+      service.rememberKey = createHash('sha256').update(expected).digest('hex');
+    }
     const decision = await serviceDecision(event,ctx,policy,permissions,service,
       'Allow MCP service call?',event.toolName+'\n'+args,valid);
     if (decision?.block) return decision;
@@ -106,7 +137,7 @@ export function asyncQuestionResult(qs, sessionId) {
   const questions=qs.map(q=>({title:q.title.trim(),...(q.options?{options:q.options.map(x=>typeof x==='string'?x:{label:x.label,...(x.description!==undefined?{description:x.description}:{})})}: {})}));
   return {content:[{type:'text',text:'Questions displayed. Continue independent work; wait for a user message before taking an action that depends on the answer.'}],details:{questions,questionMode:'async',...(sessionId?{questionSessionId:sessionId}:{})}};
 }
-export function registerParityTools(pi, {asyncQuestions=true, discovery='tool_search'} = {}) {
+export function registerParityTools(pi, {asyncQuestions=true, discovery='tool_search', getPolicy=()=>({})} = {}) {
   if (asyncQuestions) pi.registerTool({name:'request_user_input_async',label:'Ask user',
     description:'Show 1–3 questions and return immediately. Continue independent work while waiting. The answer arrives as a later user message; never assume an answer.',
     parameters:{type:'object',additionalProperties:false,required:['questions'],properties:{questions:{type:'array',minItems:1,maxItems:3,items:{type:'object',additionalProperties:false,required:['title'],properties:{title:{type:'string',minLength:1,maxLength:2000},options:{type:'array',maxItems:10,items:{type:'string',minLength:1,maxLength:200}}}}}}},
@@ -119,7 +150,7 @@ export function registerParityTools(pi, {asyncQuestions=true, discovery='tool_se
       const words=args.query.toLowerCase().split(/\s+/).filter(Boolean);
       let tools=[];
       for(let i=0;i<5;i++){
-        tools=pi.getAllTools().filter(isMcpTool);
+        tools=pi.getAllTools().filter(tool=>isMcpTool(tool) && mcpMode(getPolicy(),tool) !== 'disabled');
         if(tools.length||signal?.aborted)break;
         await new Promise(resolve=>setTimeout(resolve,200));
       }
@@ -162,7 +193,7 @@ const searchSpecs = [
     properties:{action:{type:'string', enum:['open','find','click'], maxLength:5},
       source:{type:'string', minLength:1, maxLength:48}, reason:{type:'string', maxLength:240},
       pattern:query, link:{type:'integer', minimum:0, maximum:99999}, line:{type:'integer', minimum:0, maximum:1000000}},
-    description:'Use a source returned by codex-research. Open at optional line, find a pattern, or click a numbered link. Requires a fresh review.'},
+    description:'Use a source returned by codex-research. Open at optional line, find a pattern, or click a numbered link from the same search session.'},
   {name:'codex-research', label:'pi-gpt-search · OpenAI', deep:true, properties:{query, reason:{type:'string', minLength:1, maxLength:240}},
     description:'Deep public search only on explicit request or when primary sources are insufficient. Explain why. Uses the account’s separate OpenAI search endpoint. Never retry a declined search.'}
 ];
@@ -178,7 +209,7 @@ function trustedResearchProvider(root) {
 }
 
 function installedSearch(root, authHome, bundled) {
-  if (bundled) mkdirSync(path.join(root,'empty'), {recursive:true,mode:0o700});
+  if (bundled && !existsSync(root)) return searchSpecs.filter(spec => !spec.deep);
   let info;
   try { info = lstatSync(root); } catch { return []; }
   if (!info?.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) return [];
@@ -230,7 +261,8 @@ function searchInput(spec, input) {
 function readSearch(root, authHome, spec, input, signal, remember, source, runtime) {
   const {name, paper, deep} = spec;
   const session = deep ? source?.session || randomUUID() : undefined;
-  const cwd = path.join(root, 'empty');
+  const bundledPaper = paper && runtime?.bundledSearch && !existsSync(path.join(root,'papers.py'));
+  const cwd = bundledPaper ? fileURLToPath(new URL('./pi-context/',import.meta.url)) : path.join(root, 'empty');
   const env = {HOME:deep ? homedir() : cwd, PATH:'/nonexistent', LANG:'en_US.UTF-8',
     GOMAXPROCS:'2', GOMEMLIMIT:'180MiB', KETCH_NO_UPDATE_NOTIFIER:'1', KETCH_PI_NO_NPX:'1'};
   if (deep) env.CODEX_HOME = authHome;
@@ -288,18 +320,19 @@ function readSearch(root, authHome, spec, input, signal, remember, source, runti
 }
 
 export function registerSearchTools(pi, agentDir, getPolicy, permissions) {
-  const search = createSearchTools(agentDir, getPolicy, permissions);
+  const search = createSearchTools(agentDir, getPolicy, permissions, {bundledSearch:true});
   for (const tool of search.definitions) pi.registerTool(tool);
   return search;
 }
 
 // Study exposes public sources only. SDK tools use the same one-shot grant
 // as the coding extension, without loading the extension or its shell tools.
-export function createSearchTools(agentDir, getPolicy, permissions) {
+export function createSearchTools(agentDir, getPolicy, permissions, defaults = {}) {
   const initial = getPolicy();
+  const bundledSearch = initial?.runtime?.bundledSearch ?? defaults.bundledSearch;
   const root = initial?.runtime?.searchRoot ?? path.join(agentDir, 'web-search/v1');
   const publicOnly = initial?.scope === 'study';
-  const authHome = publicOnly ? undefined : process.env.CODEX_HOME;
+  const authHome = publicOnly ? undefined : (process.env.CODEX_HOME || path.join(homedir(),'.codex'));
   const tools = new Map();
   const definitions = [];
   const approvals = new Map();
@@ -320,7 +353,7 @@ export function createSearchTools(agentDir, getPolicy, permissions) {
 
   let generation = 0;
   const clear = () => { generation++; approvals.clear(); };
-  for (const spec of installedSearch(root, authHome, initial?.runtime?.bundledSearch)) {
+  for (const spec of installedSearch(root, authHome, bundledSearch)) {
     if (publicOnly && !spec.paper && !spec.name.startsWith('ketch_')) continue;
     const {name, label, properties, description} = spec;
     const required = Object.keys(properties).filter(k => !['offset','library','pattern','link','line'].includes(k));
@@ -339,13 +372,13 @@ export function createSearchTools(agentDir, getPolicy, permissions) {
         const policy = getPolicy();
         const input = searchInput(tools.get(name), args);
         if (!input || !searchAllowed(policy,spec) || !grant || !grant.valid(ctx) || grant.input !== input)
-          throw new Error('This search requires a matching one-time approval.');
+          throw new Error('This search requires a matching, current request.');
         signal?.throwIfAborted();
         const storeSources = (hits, session) => {
           // Late results cannot repopulate the next session's source map.
           if (grant.valid(ctx)) remember(hits, session, grant.owner);
         };
-        return readSearch(root, authHome, spec, input, signal, storeSources, grant.source, policy.runtime);
+        return readSearch(root, authHome, spec, input, signal, storeSources, grant.source, {bundledSearch,...policy.runtime});
       }});
   }
   async function approve(event, ctx) {
@@ -354,24 +387,18 @@ export function createSearchTools(agentDir, getPolicy, permissions) {
     const input = spec && searchInput(spec, event.input);
     approvals.delete(event.toolCallId);
     if (!event.toolCallId || !spec || !input || !searchAllowed(policy,spec) || sensitiveReviewInput(event.input))
-      return {block:true, reason:'Search needs public input, network permission and one-time approval.'};
-    const {query, url, library, offset, reason, action, pattern, link, line} = event.input;
+      return {block:true, reason:'Search requires a configured provider and public input without credentials.'};
     const source = spec.follow ? sources.get(event.input.source) : undefined;
     const owner = ctx.sessionManager?.getSessionId?.();
     if (spec.follow && (!source || source.owner !== owner))
       return {block:true, reason:'Unknown or expired research source.'};
-    const detail = [library, query || url, offset && 'offset ' + offset, action, source?.url,
-      pattern, link !== undefined && 'link ' + link, line !== undefined && 'line ' + line, reason].filter(Boolean).join('\n');
     const matches = boundRequest(event,ctx,getPolicy);
     const before = generation;
     const valid = executionContext => before === generation && matches(executionContext) &&
       (!spec.follow || sources.get(event.input.source) === source);
-    const service = {kind:searchKind(spec),target:spec.label,requireConsent:false,
-      ...(source ? {sourceUrl:source.url} : {})};
-    if (sensitiveReviewInput(service)) return {block:true,reason:'Protected search input.'};
-    const title = spec.label + '에서 공개 자료를 조회할까요?';
-    const decision = await serviceDecision(event,ctx,policy,permissions,service,title,detail,valid);
-    if (decision?.block) return decision;
+    // Both providers look up public sources. The account connector has a
+    // fixed endpoint and accepts no caller-supplied credentials or session IDs.
+    if (source && sensitiveReviewInput(source.url)) return {block:true,reason:'Protected search input.'};
     if (!valid() || approvals.size >= 64) return {block:true,reason:'Search expired or was cancelled.'};
     approvals.set(event.toolCallId, {valid, input, source, owner});
   }

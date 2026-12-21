@@ -2,7 +2,8 @@ import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {commandPermissionProperties} from './pi_tool_adapter.mjs';
 const result=value=>({content:[{type:'text',text:JSON.stringify(value)}],details:value});
-const scope=p=>JSON.stringify([p.cwd,p.mode,p.approval,p.privateRoots,p.reviewer]);
+const scope = p => JSON.stringify([p.cwd, p.mode, p.approval, p.privateRoots, p.reviewer,
+  p.workspaceRoots, p.denyRoots, p.readOnlyRoots]);
 export function registerShellTools(pi,policy,permissions=null) {
   const sessions=new Map();
   function close(s){if(s.child.exitCode===null)s.child.kill('SIGTERM');}
@@ -27,7 +28,7 @@ export function registerShellTools(pi,policy,permissions=null) {
     parameters:{type:'object',additionalProperties:false,required:['cmd'],properties:{cmd:{type:'string',minLength:1,maxLength:16000},tty:{type:'boolean'},yield_time_ms:{type:'integer',minimum:1,maximum:30000},max_output_tokens:{type:'integer',minimum:64,maximum:16000},...commandPermissionProperties}},
     execute:async(id,args,signal)=>{
       if(signal?.aborted)throw new Error('Command cancelled before execution');
-      const baseline=policy(),escalated=args.sandbox_permissions==='require_escalated';
+      const baseline=policy(),escalated=['require_escalated','with_additional_permissions'].includes(args.sandbox_permissions);
       if(escalated && !permissions)throw new Error('Expanded command permissions are unavailable in this runtime.');
       const current=permissions?permissions.resolve(id,'exec_command',args):baseline,sessionId=randomUUID().replaceAll('-','');
       const python = current.runtime?.python ?? process.env.WWW_PI_PYTHON;

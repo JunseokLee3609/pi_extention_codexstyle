@@ -1,11 +1,31 @@
-// No model calls. Use the local Codex rules evaluator only for user-owned
-// .rules files. The sandbox and one-call approval are still authoritative.
+// Codex evaluates the user's .rules files without launching a model or executing the command.
 import {existsSync, lstatSync, readdirSync, realpathSync} from 'node:fs';
-import {execFile} from 'node:child_process';
+import {execFile, execFileSync} from 'node:child_process';
 import {promisify} from 'node:util';
 const invoke = promisify(execFile);
 import {homedir} from 'node:os';
 import path from 'node:path';
+
+// Read the configured account once at session activation. Only narrowed
+// service settings cross the helper boundary. Keep them out of chat history.
+export function serviceSettings(agentDir, policy) {
+  const home = process.env.CODEX_HOME || path.join(homedir(),'.codex');
+  if (!existsSync(path.join(home,'config.toml'))) return {};
+  const python = policy.runtime?.python || process.env.WWW_PI_PYTHON;
+  const helper = policy.runtime?.helper || process.env.WWW_PI_HELPER;
+  if (!python || !helper) return {};
+  try {
+    const raw = execFileSync(python,['-I','-B',helper,'--service-policy',agentDir,policy.cwd],{
+      encoding:'utf8', timeout:3000, maxBuffer:256*1024, stdio:['ignore','pipe','ignore'],
+      env:{HOME:homedir(), CODEX_HOME:home}
+    });
+    const {servers, webSearch, workspaceRoots, denyRoots, readOnlyRoots} = JSON.parse(raw);
+    return {mcpServers:servers, webSearch, workspaceRoots, denyRoots, readOnlyRoots};
+  } catch {
+    // A malformed config must not discard a disabled search or an MCP prompt.
+    return {mcpUnavailable:true,webSearch:'disabled'};
+  }
+}
 
 export function userRules(agentDir) {
   const home = process.env.CODEX_HOME || path.join(homedir(), '.codex');
@@ -36,9 +56,23 @@ export function userRules(agentDir) {
 // treat substitutions, redirects, globbing or pipelines as a literal permit.
 function literalArgv(text) {
   if (/[\n\r\x00]/.test(text)) return;
-  const parts = text.trim().split(/[ \t]+/);
-  if (parts.some(part => !/^[A-Za-z0-9_+@,.:=%/-]+$/.test(part)) || parts[0].includes('=')) return;
-  return parts;
+  const parts = [];
+  // Accept only complete literal words, including a quoted argument with
+  // spaces. Never unquote shell expansions to manufacture an allow match.
+  const token = /(?:[A-Za-z0-9_+@,.:=%/-]+|'([^']*)'|"([^"$\x60\\]*)")(?=[ \t]|$)/y;
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] === ' ' || text[index] === '\t') {
+      index++;
+      continue;
+    }
+    token.lastIndex = index;
+    const match = token.exec(text);
+    if (!match) return;
+    parts.push(match[1] ?? match[2] ?? match[0]);
+    index = token.lastIndex;
+  }
+  if (parts[0] && !parts[0].includes('=')) return parts;
 }
 
 async function checkArguments(argv, rules) {
@@ -52,7 +86,7 @@ async function checkArguments(argv, rules) {
     const value = JSON.parse(stdout);
     if (!Array.isArray(value.matchedRules)) return 'unavailable';
     if (!value.matchedRules.length) return;
-    return ['forbidden','prompt','allow'].includes(value.decision) ? value.decision : 'unavailable';
+    return ['forbidden','prompt-user','prompt','allow'].includes(value.decision) ? value.decision : 'unavailable';
   } catch {
     return 'unavailable';
   }
@@ -80,8 +114,18 @@ export async function ruleDecision(command, rules) {
     if (decisions.has('forbidden')) return 'forbidden';
   }
   if (decisions.has('unavailable')) return 'unavailable';
+  if (decisions.has('prompt-user')) return 'prompt-user';
   if (decisions.has('prompt')) return 'prompt';
   if (literal && commands.size === 1 && decisions.has('allow')) return 'allow';
+}
+
+// Codex core/exec_policy.rs applies fallback decisions only to unmatched
+// commands. A rule for a prefix must cover the entire parsed invocation.
+export function commandDecision(rule, dangerous, policy, expansion) {
+  if (rule) return rule;
+  if (dangerous || policy.approval === 'untrusted' || expansion)
+    return policy.approval === 'never' ? 'forbidden' : 'prompt';
+  return 'allow';
 }
 
 // Match the Unix forced-removal cases in Codex command_safety, including
@@ -170,16 +214,36 @@ function walkShell(command, visit, depth = 0) {
 
 export function commandRequest(input, policy) {
   const extra = input.additional_permissions;
-  if (extra === undefined) return {network:true, write:[]};
-  if (!extra || typeof extra !== 'object' || Array.isArray(extra) ||
-      Object.keys(extra).some(k => k !== 'network' && k !== 'write') ||
-      (extra.network !== undefined && typeof extra.network !== 'boolean'))
-    throw new Error('Invalid additional permissions.');
-  const write = extra.write ?? [];
-  if (!Array.isArray(write) || write.length > 8 ||
-      write.some(p => typeof p !== 'string' || !p.trim() || p.length > 4096 || /[\x00-\x1f]/.test(p)))
-    throw new Error('Request up to eight individual files.');
-  if (!write.length && !extra.network) throw new Error('The expansion needs a file or network scope.');
+  if (extra === undefined) {
+    if (input.sandbox_permissions === 'with_additional_permissions')
+      throw new Error('Specify the additional file or network permissions.');
+    return {network:true, read:[], write:[], approvedCommand:true};
+  }
+  function validateKeys(value, keys) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        Object.keys(value).some(k => !keys.includes(k)))
+      throw new Error('Invalid additional permissions.');
+  }
+  function paths(value = []) {
+    if (!Array.isArray(value) || value.some(p => typeof p !== 'string' ||
+        !p.trim() || p.length > 4096 || /[\x00-\x1f]/.test(p)))
+      throw new Error('Invalid file or directory name.');
+    return [...new Set(value)];
+  }
+  validateKeys(extra, ['network', 'write', 'file_system']);
+  const files = extra.file_system === undefined ? {} : extra.file_system;
+  validateKeys(files, ['read', 'write']);
+  if (extra.write !== undefined && files.write !== undefined)
+    throw new Error('Supply only one set of write paths.');
+  const read = paths(files.read);
+  const write = paths(extra.write === undefined ? files.write : extra.write);
+  let network = extra.network;
+  if (network !== undefined && typeof network !== 'boolean') {
+    validateKeys(network, ['enabled']);
+    if (typeof network.enabled !== 'boolean') throw new Error('Invalid network permissions.');
+    network = network.enabled;
+  }
+  if (!write.length && !read.length && !network) throw new Error('The expansion needs a file or network scope.');
   if (write.length && policy.mode === 'read-only') throw new Error('Read-only mode cannot grant writes.');
-  return {network:extra.network === true, write};
+  return {network:network === true, read, write, approvedCommand:false};
 }

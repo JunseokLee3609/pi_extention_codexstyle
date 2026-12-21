@@ -1,8 +1,5 @@
 import {registerPermissions} from './permissions.mjs';
-import {runtimeRoot} from '../vendor/sol-pi/src/sol-pi/runtime-paths.ts';
-import {registerObservationPack} from '../vendor/sol-pi/src/sol-pi/extensions/observation-pack/index.ts';
-import {registerEvidencePreservingReducer} from '../vendor/sol-pi/src/sol-pi/extensions/evidence-preserving-reducer/index.ts';
-import {registerOnlineContextCompact} from '../vendor/sol-pi/src/sol-pi/extensions/online-context-compact/index.ts';
+import {registerSol} from './sol.mjs';
 import {existsSync, realpathSync} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -18,7 +15,12 @@ const entry = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(entry), '..');
 
 function terminalRuntime(agentDir) {
-  const python = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3'].find(existsSync);
+  // macOS can ship Python 3.9 without tomllib. A versioned Homebrew
+  // installation need not expose an unversioned python3 link.
+  const python = ['/opt/homebrew/bin','/usr/local/bin','/usr/bin']
+    .flatMap(bin => ['python3.15','python3.14','python3.13','python3.12','python3.11','python3']
+      .map(name => path.join(bin,name)))
+    .find(existsSync);
   if (!python) throw new Error('Pi Context requires Python 3.');
   const helper = pinHelper(path.join(root, 'pi_tools.py'), agentDir);
   const bundle = path.join(root, 'public-search',process.platform + '-' + process.arch);
@@ -106,7 +108,7 @@ function registerGoals(pi) {
   return goals;
 }
 
-export default function piContext(pi) {
+export default function piContext(pi,source = entry) {
   // Viewer sessions own their tools, branch projection, and approval transport.
   if (process.env.WWW_PI_POLICY_KEY) return;
   const agentDir = getAgentDir();
@@ -117,26 +119,33 @@ export default function piContext(pi) {
     runtime, privateRoots, skillHomes:[agentDir,process.env.CODEX_HOME].filter(Boolean)
   };
   const getPolicy = () => policy;
-  registerObservationPack(pi);
-  registerEvidencePreservingReducer(pi, {reducerProvider:'openai-codex', reducerModel:'gpt-6-luna'});
-  registerOnlineContextCompact(pi, 12.5);
+  const sol = registerSol(pi,source);
   const goals = registerGoals(pi);
   registerQuestions(pi);
   const engine = registerEngine(pi,{
-    getPolicy,agentDir,entry,codemode:createCodemodeExtension,codemodeName:'pi_codemode',fusion:true,
-    discovery:'pi_tool_search', projectGraph:agentDir === path.join(process.env.HOME,'.pi/agent'),
-    sol:{
-      accepts(tool) {
-        if (!['obs_recall','update_plan'].includes(tool?.name)) return false;
-        const file = tool.sourceInfo?.path;
-        return file && path.isAbsolute(file) && realpathSync(file) === realpathSync(entry);
-      },
-      validate(event,ctx) {
-        if (event.toolName === 'obs_recall' && !canRecall(ctx,event.input.id))
-          return {block:true,reason:'Observation is missing or belongs to another session.'};
-      }
+    getPolicy,agentDir,entry:source,codemode:createCodemodeExtension,fusion:true,
+    projectGraph:agentDir === path.join(process.env.HOME,'.pi/agent'),
+    sol
+  });
+  function writable(ctx) {
+    return !ctx.sessionManager.getSessionFile() || engine.writer.owns(ctx.sessionManager.getSessionId());
+  }
+  pi.on('session_start',async (_event,ctx) => {
+    if (!ctx.sessionManager.getSessionFile()) return;
+    try {
+      await engine.writer.claim(ctx.sessionManager.getSessionId(),runtime.python,runtime.helper);
+    } catch (error) {
+      ctx.ui.notify(error.message,'error');
+      ctx.shutdown();
     }
   });
+  pi.on('session_shutdown',() => engine.writer.release());
+  pi.on('input',(_event,ctx) => {
+    if (writable(ctx)) return {action:'continue'};
+    ctx.ui.notify('This Pi session is already open for writing. Reopen it after closing the other writer.','error');
+    return {action:'handled'};
+  });
+
   pi.registerCommand('approve', {
     description:'Approve one retry of a recent automatic review denial',
     async handler(args,ctx) {
@@ -155,21 +164,9 @@ export default function piContext(pi) {
     }
   });
   let instructions = '';
-  function canRecall(ctx, id) {
-    if (!/^obs_[a-f0-9]{24}$/.test(id)) return false;
-    try {
-      const dir = ctx.sessionManager.getSessionDir();
-      const root = runtimeRoot(ctx);
-      const sessionRoot = dir
-        ? path.join(realpathSync(dir), 'sol-pi', ctx.sessionManager.getSessionId())
-        : realpathSync(root);
-      const rel = path.join('observation-pack', 'objects', id + '.txt');
-      return realpathSync(path.join(root, rel)) === path.join(sessionRoot, rel);
-    } catch {
-      return false;
-    }
-  }
-  registerViewerCompaction(pi, {buildSessionProjection, convertToLlm, getTurnInstructions:() => instructions, canRecall});
+  registerViewerCompaction(pi, {
+    buildSessionProjection, convertToLlm, getTurnInstructions:() => instructions, canRecall:sol.canRecall
+  });
   pi.on('before_agent_start', event => {
     instructions = goals.instructions();
     if (instructions) return {systemPrompt:event.systemPrompt + '\n\n' + instructions};
@@ -178,8 +175,11 @@ export default function piContext(pi) {
   registerPermissions(pi,agentDir,getPolicy,(settings,cwd,ctx) => {
     engine.clear(true);
     instructions = '';
-    policy = {...policy,...settings,cwd:realpathSync(cwd)};
-    engine.activate(ctx);
+    policy = {...policy,...settings,cwd:realpathSync(cwd),
+      privateRoots:[...privateRoots,sol.privateRoot()].filter(Boolean)};
+    engine.activate(ctx,{actionFusion:!!sol.enabled().actionFusion});
   });
-  pi.on('tool_call',(event,ctx) => engine.authorize(event,ctx));
+  pi.on('tool_call',(event,ctx) => writable(ctx)
+    ? engine.authorize(event,ctx)
+    : {block:true,reason:'This Pi session no longer has its writer lock.'});
 }

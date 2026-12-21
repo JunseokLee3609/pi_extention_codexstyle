@@ -13,7 +13,6 @@ import json
 import math
 import os
 import re
-import pwd
 from pathlib import Path
 import shutil
 import signal
@@ -27,10 +26,11 @@ LIMIT = 2 * 1024 * 1024
 
 def private_roots(policy):
     # Trusted host configuration, never model arguments. Resolve aliases as well.
-    roots = [Path.home()/'.codex', Path.home()/'.pi/agent', Path.home()/'.ssh', Path.home()/'.codex-web-viewer-runtime',
+    roots = [Path.home()/'.codex', Path.home()/'.pi/agent', Path.home()/'.codex-web-viewer-runtime',
              Path.home()/'.local/share/viewer-spannercg',
              Path('/tmp')/('codex-web-worker-' + str(os.getuid()))]
-    roots += [Path.home()/name for name in ('.aws', '.gnupg', '.config/gh', '.local/share/pi-codex/agent')]
+    roots.append(Path.home()/'.local/share/pi-codex/agent')
+    roots.extend(Path(value) for value in policy.get('denyRoots', []))
     roots += [Path(value) for value in policy.get('privateRoots', []) if isinstance(value, str) and value.startswith('/')]
     return list(dict.fromkeys(path.resolve() for path in roots))
 
@@ -39,11 +39,12 @@ def skill_directories(policy):
     # These roots are provided by the extension, never accepted as tool input.
     # Never expose neighbouring auth, histories, control files or symlink targets.
     private = private_roots(policy)
+    denied = {Path(name).resolve() for name in policy.get('denyRoots', [])}
     homes = [Path.home()/'.codex', Path.home()/'.pi/agent']
     homes.extend(Path(v) for v in policy.get('skillHomes', []) if isinstance(v, str) and v.startswith('/'))
     result = []
     for home in dict.fromkeys(directory.resolve() for directory in homes):
-        if home not in private or any(home.is_relative_to(parent) for parent in private if home != parent):
+        if home in denied or home not in private or any(home.is_relative_to(parent) for parent in private if home != parent):
             continue
         skills = home/'skills'
         try:
@@ -67,19 +68,33 @@ def policy_denial(policy, reason, remedy):
         '\nPermission mode: ' + policy['mode'] + '\nNext step: ' + remedy)
 
 
-# Keep the same roots read-only for file tools, fused writes and both shells.
-def protected_workspace_paths(policy):
-    root = Path(policy['cwd']).resolve()
-    return tuple(root / name for name in ('.git', '.agents', '.codex', '.aws'))
+METADATA_NAMES = ('.git', '.agents', '.codex', '.aws')
+
+
+def workspace_roots(policy):
+    return tuple(dict.fromkeys([Path(policy['cwd']).resolve(),
+                                *(Path(name) for name in policy.get('workspaceRoots', []))]))
+
+
+def protected_workspace_paths(policy, targets=()):
+    roots = list(workspace_roots(policy))
+    roots.extend(Path(t['path']) for t in targets if t.get('directory'))
+    protected = [root / name for root in roots for name in METADATA_NAMES]
+    protected.extend(Path(name) for name in policy.get('readOnlyRoots', []))
+    return tuple(protected)
 
 
 def workspace_writable(path, policy):
-    root = Path(policy['cwd']).resolve()
-    if not path.is_relative_to(root):
+    if any(path.is_relative_to(Path(name)) for name in policy.get('readOnlyRoots', [])):
         return False
-    # macOS filenames may be case-insensitive.
-    first = path.relative_to(root).parts[:1]
-    return not first or first[0].casefold() not in {p.name for p in protected_workspace_paths(policy)}
+    inside = False
+    for root in workspace_roots(policy):
+        if path.is_relative_to(root):
+            inside = True
+            relative = path.relative_to(root)
+            if relative.parts and relative.parts[0].casefold() in METADATA_NAMES:
+                return False
+    return inside
 
 
 def permitted(path, policy, write=False, *, reviewed_path=None):
@@ -268,12 +283,166 @@ def read_range(path, args, *, external=False):
         return dict(text=text,details=details)
 
 
+def writer_lease(identifier):
+    if os.getuid() == 0 or not re.fullmatch('[a-zA-Z0-9_-]{1,80}', identifier):
+        raise PermissionError('Invalid member session lease')
+    directory = Path.home() / '.pi/agent/web-writers'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError('Unsafe session lease directory')
+    with os.fdopen(open_file(directory / (identifier + '.lock'), os.O_RDWR | os.O_CREAT), 'r+b') as stream:
+        lock = os.fstat(stream.fileno())
+        if not stat.S_ISREG(lock.st_mode) or lock.st_uid != os.getuid() or lock.st_mode & 0o077:
+            raise PermissionError('Unsafe session lease file')
+        # The previous Pi may have exited just before its stdio lease helper
+        # receives EOF. Wait for that bounded handoff; never unlink or steal a
+        # live writer's lock, and never proceed without the actual flock.
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.025)
+        print('ready', flush=True)
+        sys.stdin.buffer.read()  # EOF when the member-owned Pi process exits.
+
+
+def codex_path_settings(config, profile, cwd):
+    """Resolve user-owned workspace additions and per-path restrictions."""
+    name = profile.get('default_permissions', config.get('default_permissions'))
+    profiles = config.get('permissions', {})
+    chain = []
+    seen = set()
+    while name and not name.startswith(':'):
+        if name in seen or name not in profiles:
+            raise ValueError('Unresolved permission profile')
+        seen.add(name)
+        chain.append(profiles[name])
+        name = profiles[name].get('extends')
+
+    roots = {}
+    paths = {}
+    if not chain:
+        legacy = profile.get('sandbox_workspace_write', config.get('sandbox_workspace_write', {}))
+        roots.update(dict.fromkeys(legacy.get('writable_roots', []), True))
+    for entry in reversed(chain):
+        roots.update(entry.get('workspace_roots', {}))
+        for base, access in entry.get('filesystem', {}).items():
+            if base == 'glob_scan_max_depth':
+                continue
+            scoped = access if isinstance(access, dict) else {'.': access}
+            for suffix, mode in scoped.items():
+                paths[base, suffix] = mode
+
+    def absolute(value):
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError('Workspace roots must be absolute')
+        return path.resolve()
+
+    workspaces = [Path(cwd).resolve(), *(absolute(key) for key, on in roots.items() if on is True)]
+    writable = set(workspaces[1:]) if name == ':workspace' or not chain else set()
+    readonly, denied = set(), set()
+    for (base, suffix), access in paths.items():
+        if base == ':workspace_roots':
+            parents = workspaces
+        elif base == ':root':
+            parents = [Path('/')]
+        elif base.startswith(':'):
+            continue
+        else:
+            parents = [absolute(base)]
+        for parent in parents:
+            if Path(suffix).is_absolute() or '..' in Path(suffix).parts:
+                raise ValueError('Invalid scoped permission path')
+            path = (parent / suffix).resolve()
+            if access == 'deny':
+                denied.add(path)
+            elif access == 'read' and path != Path('/'):
+                readonly.add(path)
+            elif access == 'write' and path not in (Path('/'), workspaces[0]):
+                writable.add(path)
+    return dict(workspaceRoots=sorted(map(str, writable)), readOnlyRoots=sorted(map(str, readonly)),
+                denyRoots=sorted(map(str, denied)))
+
+
+def codex_service_policy(agent_dir, cwd):
+    """Project only user service rules. Never return transports, tokens or headers."""
+    import tomllib
+
+    def load(file, parse):
+        # macOS exposes these system directories through /private. Preserve
+        # the no-follow walk for every component beneath the system alias.
+        if sys.platform == 'darwin' and file.is_absolute() and file.parts[1] in ('var', 'tmp', 'etc'):
+            alias = Path('/') / file.parts[1]
+            canonical = Path('/private') / alias.name
+            if alias.resolve() == canonical:
+                file = canonical / file.relative_to(alias)
+        try:
+            stream = open_file(file, os.O_RDONLY)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(stream, 'rb') as handle:
+            info = os.fstat(stream)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    info.st_mode & 0o022 or info.st_size > 2 * 1024 * 1024):
+                raise PermissionError('Unsafe user service settings')
+            return parse(handle)
+
+    config_home = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex')
+    config = load(config_home/'config.toml', tomllib.load)
+    profile_name = config.get('profile')
+    profile = config.get('profiles', {}).get(profile_name, {})
+    search = profile.get('web_search', config.get('web_search'))
+    result = {'servers':{}, **codex_path_settings(config, profile, cwd)}
+    if search in ('disabled', 'cached', 'live'):
+        result['webSearch'] = search
+    servers = config.get('mcp_servers', {})
+    if not servers:
+        return result
+    installed = load(Path(agent_dir)/'mcp.json', json.load).get('mcpServers', {})
+    project_config = Path(cwd)/'.pi/mcp.json'
+
+    def mode(value, matched):
+        if value not in ('auto', 'prompt', 'writes', 'approve'):
+            raise ValueError('Unknown MCP approval policy')
+        # A same-named project or a different endpoint cannot borrow an allow.
+        return 'auto' if value == 'approve' and not matched else value
+
+    for name, server in servers.items():
+        if not re.fullmatch(r'[a-zA-Z0-9_-]+', name):
+            continue
+        peer = installed.get(name) or {}
+        same_endpoint = (bool(server.get('url')) and server['url'] == peer.get('url') or
+                         bool(server.get('command')) and os.path.isabs(server['command']) and
+                         server['command'] == peer.get('command') and
+                         server.get('args', []) == peer.get('args', []) and
+                         server.get('cwd') == peer.get('cwd'))
+        matched = same_endpoint and not os.path.lexists(project_config)
+        tools = {}
+        for tool_name, tool in server.get('tools', {}).items():
+            if 'approval_mode' in tool:
+                tools[tool_name] = mode(tool['approval_mode'], matched)
+        result['servers'][name] = {
+            'enabled':server.get('enabled', True),
+            'allow':server.get('enabled_tools'),
+            'deny':server.get('disabled_tools', []),
+            'mode':mode(server.get('default_tools_approval_mode', 'auto'), matched),
+            'tools':tools,
+        }
+    return result
+
+
 def command_scope(policy, requested):
     """Resolve explicit additional write targets without granting their parents."""
     if policy.get('mode') not in ('workspace-write', 'workspace-network'):
         raise PermissionError('This policy cannot expand writable paths')
-    if not isinstance(requested, list) or not 1 <= len(requested) <= 8:
-        raise ValueError('Provide one to eight write paths')
+    if not isinstance(requested, list):
+        raise ValueError('Provide a list of write paths')
     workspace = Path(policy['cwd']).resolve()
     result = []
     for name in requested:
@@ -281,11 +450,12 @@ def command_scope(policy, requested):
         permitted(name, policy, write=True, reviewed_path=path)
         if path == Path.home().resolve() or path == Path('/') or workspace.is_relative_to(path):
             raise PermissionError('Request only a specific target outside the workspace')
-        if any(part.casefold() in ('.git', '.agents', '.codex', '.aws') for part in path.parts):
+        if any(part.casefold() in METADATA_NAMES for part in path.parts):
             raise PermissionError('Use a reviewed file edit for protected metadata')
         if any(root.is_relative_to(path) for root in private_roots(policy)):
             raise PermissionError('A write grant cannot contain private directories')
         parent = path.parent.stat()
+        directory = False
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -293,10 +463,10 @@ def command_scope(policy, requested):
                 raise PermissionError('Use the write tool to create an external file on this platform')
             identity = None
         else:
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise PermissionError('Only a specific regular file can be requested')
-            identity = file_identity(info)
-        result.append(dict(path=str(path), parent=[str(parent.st_dev), str(parent.st_ino)], identity=identity))
+            directory = stat.S_ISDIR(info.st_mode)
+            identity = [str(info.st_dev), str(info.st_ino)] if directory else file_identity(info)
+        result.append(dict(path=str(path), parent=[str(parent.st_dev), str(parent.st_ino)],
+                           identity=identity, directory=directory))
     return result
 
 
@@ -307,18 +477,16 @@ def command_targets(policy):
     return targets
 
 
-def sandbox(command, policy, temporary):
-    if re.match(r'^\s*(?:/usr/bin/)?ssh(?:\s|$)', command):
-        raise PermissionError('SSH needs the member account’s configuration. Request standalone ssh with sandbox_permissions=require_escalated and a justification. Existing host keys are required; trust is never added automatically.')
+def sandbox(command, policy, temporary, *, agent_socket=None):
     mode = policy['mode']
     # Seatbelt matches canonical paths: /tmp is a symlink on macOS. A literal
     # /tmp grant leaves Node/mktemp unable to use the per-command scratch root.
-    roots = [] if mode == 'read-only' else [str(Path(policy['cwd']).resolve()), str(Path(temporary).resolve())]
+    roots = [] if mode == 'read-only' else [*map(str, workspace_roots(policy)), str(Path(temporary).resolve())]
     full = mode == 'danger-full-access'
     network = mode in ('workspace-network', 'danger-full-access') or policy.get('networkAccess') is True
     targets = command_targets(policy)
     private = private_roots(policy)
-    readonly = protected_workspace_paths(policy) if roots and not full else ()
+    readonly = protected_workspace_paths(policy, targets) if roots and not full else ()
     if sys.platform == 'darwin' and Path('/usr/bin/sandbox-exec').exists():
         forms = ['(version 1)', '(allow default)']
         if not full: forms += ['(deny file-write*)']
@@ -328,7 +496,8 @@ def sandbox(command, policy, temporary):
         if roots:
             forms += ['(allow file-write* ' + ' '.join('(subpath ' + json.dumps(root,ensure_ascii=False) + ')' for root in roots) + ')']
         for target in targets:
-            forms.append('(allow file-write* (literal ' + json.dumps(target['path'], ensure_ascii=False) + '))')
+            kind = 'subpath' if target.get('directory') else 'literal'
+            forms.append(f'(allow file-write* ({kind} ' + json.dumps(target['path'], ensure_ascii=False) + '))')
         if readonly:
             forms.append('(deny file-write* ' + ' '.join(
                 '(subpath ' + json.dumps(str(item), ensure_ascii=False) + ')' for item in readonly) + ')')
@@ -345,6 +514,9 @@ def sandbox(command, policy, temporary):
             # macOS getaddrinfo uses this system service, unlike dig's direct DNS.
             # Keep every other UNIX socket (including agent control sockets) denied.
             forms += ['(allow network-outbound (literal "/private/var/run/mDNSResponder"))']
+            if agent_socket:
+                forms.append('(allow network-outbound (literal ' +
+                             json.dumps(os.path.realpath(agent_socket), ensure_ascii=False) + '))')
         else:
             forms += ['(deny network*)']
         return ['/usr/bin/sandbox-exec', '-p', '\n'.join(forms), '/bin/bash', '-c', command]
@@ -387,7 +559,7 @@ def linux_sandbox(policy, temporary, argv):
     def mount(*args):
         subprocess.run([shutil.which('mount'), *args], stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
-    roots = [] if policy['mode'] == 'read-only' else [Path(policy['cwd']).resolve(), Path(temporary).resolve()]
+    roots = [] if policy['mode'] == 'read-only' else [*workspace_roots(policy), Path(temporary).resolve()]
     mount('--make-rprivate', '/')
     mount('--rbind', '/', '/')
     # Apply RO recursively at the VFS layer, including inaccessible Docker
@@ -404,7 +576,7 @@ def linux_sandbox(policy, temporary, argv):
     for root in [*roots, *(entry['path'] for entry in command_targets(policy))]:
         mount('--bind', str(root), str(root))
         mount('-o', 'remount,bind,rw', str(root))
-    readonly = protected_workspace_paths(policy) if roots and policy['mode'] != 'danger-full-access' else ()
+    readonly = protected_workspace_paths(policy, policy.get('reviewedTargets', [])) if roots and policy['mode'] != 'danger-full-access' else ()
     for source in (*readonly, *protected_sources()):
         if source.exists() and not source.is_symlink():
             mount('--bind', str(source), str(source))
@@ -471,74 +643,52 @@ def agent_control_command(command):
     return False
 
 
-def ssh_argv(command, policy):
-    """One approved system SSH invocation, as the member, outside namespaces.
+def approved_sandbox(command, policy, temporary, env):
+    """Hand a single reviewed command to the local Codex sandbox, without starting a model."""
+    locations = ['/opt/homebrew/bin/codex', '/usr/local/bin/codex', '/usr/bin/codex',
+                 str(Path.home()/'.local/bin/codex')]
+    program = next((Path(p).resolve() for p in locations if os.access(p, os.X_OK)), None)
+    if not program or not program.is_file():
+        raise PermissionError('This expansion needs codex sandbox. Specify only network or individual paths instead.')
+    if policy['mode'] not in ('workspace-write', 'workspace-network') or policy.get('approval') == 'never':
+        raise PermissionError('One-command expansion is unavailable for this policy')
+    # Match Codex for_approved_command. A command grant expires with the child.
+    # Keep the viewer's private transport, credentials, source and denied paths
+    # protected even for a reviewed command. Do not load the user's chat state.
+    entries = [dict(path=dict(type='special', value=dict(kind='root')), access='write')]
+    for item in [*protected_workspace_paths(policy), *protected_sources()]:
+        entries.append(dict(path=dict(type='path', path=str(item)), access='read'))
+    for item in private_roots(policy):
+        entries.append(dict(path=dict(type='path', path=str(item)), access='deny'))
+    state = dict(sandboxCwd=Path(policy['cwd']).resolve().as_uri(), permissionProfile=dict(
+        type='managed', file_system=dict(type='restricted', entries=entries),
+        network='enabled' if policy.get('networkAccess') else 'restricted'))
+    home = Path(temporary)/'codex'
+    home.mkdir(mode=0o700)
+    env['CODEX_HOME'] = str(home)
+    args = [str(program), 'sandbox', '--sandbox-state-json', json.dumps(state)]
+    if env.get('SSH_AUTH_SOCK'):
+        args.extend(['--allow-unix-socket', env['SSH_AUTH_SOCK']])
+    return [*args, '--', '/bin/bash', '-c', command]
 
-    No local shell, credential export, trust writes, forwarding, multiplexing,
-    or interactive SSH escape commands. Only the approval bridge sets sshAccess.
-    """
-    if policy.get('sshAccess') is not True:
-        return None
-    denied = ('Approved SSH access requires standalone ssh [-T] [-p port] [-l user] host [remote command]. '
-              'Local shell composition, custom configs, forwarding and trust overrides are not permitted.')
-    if policy.get('mode') not in ('workspace-write', 'workspace-network', 'danger-full-access') or not 0 < os.getuid() == os.geteuid():
-        raise PermissionError('SSH requires the signed-in member account and exact-call approval.')
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|<>()')
-        lexer.whitespace_split = True; lexer.commenters = ''
-        words = list(lexer)
-    except ValueError:
-        raise PermissionError(denied) from None
-    if not words or words.pop(0) not in ('ssh','/usr/bin/ssh'):
-        raise PermissionError(denied)
-    if any(word and all(c in ';&|<>()' for c in word) for word in words):
-        raise PermissionError(denied)
-    options = []
-    while words and words[0].startswith('-'):
-        flag = words.pop(0)
-        if flag == '--': break
-        if flag == '-T': continue
-        # Keep established, non-interactive clients compatible. These switches
-        # only restate restrictions already enforced by the system client.
-        if flag == '-o' and words and words[0] in ('BatchMode=yes', 'StrictHostKeyChecking=yes'):
-            words.pop(0)
-            continue
-        if flag not in ('-p','-l') or not words:
-            raise PermissionError(denied)
-        value = words.pop(0)
-        if flag == '-p':
-            valid = re.fullmatch(r'[0-9]{1,5}', value) and 0 < int(value) <= 65535
-        else:
-            valid = re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', value)
-        if not valid: raise PermissionError(denied)
-        options += [flag,value]
-    if not words or not re.fullmatch(r'(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_\[][A-Za-z0-9_.:\[\]-]*', words[0]):
-        raise PermissionError(denied)
-    record = pwd.getpwuid(os.getuid())
-    home = Path(record.pw_dir)
-    if not home.is_absolute() or record.pw_uid != os.getuid():
-        raise PermissionError('SSH member identity is unavailable.')
-    argv = ['/usr/bin/ssh','-T']
-    for setting in ('BatchMode=yes','StrictHostKeyChecking=yes','UpdateHostKeys=no',
-                    'CheckHostIP=no','VerifyHostKeyDNS=no',
-                    'ForwardAgent=no','ClearAllForwardings=yes','ControlMaster=no','ControlPath=none',
-                    'PermitLocalCommand=no','EscapeChar=none','RemoteCommand=none',
-                    'RequestTTY=no','SessionType=default','ForkAfterAuthentication=no','AddKeysToAgent=no',
-                    'ConnectTimeout=15','ConnectionAttempts=1'):
-        argv += ['-o',setting]
-    config = home/'.ssh/config'
-    if config.exists(): argv += ['-F',str(config)]
-    return [*argv,*options,'--',*words]
+
+def command_process(command, policy, temporary):
+    network = policy.get('networkAccess') is True or policy.get('mode') in ('workspace-network', 'danger-full-access')
+    env = command_environment(temporary, ssh=network)
+    if policy.get('approvedCommand') is True:
+        argv = approved_sandbox(command, policy, temporary, env)
+    elif 'SSH_AUTH_SOCK' in env:
+        argv = sandbox(command, policy, temporary, agent_socket=env['SSH_AUTH_SOCK'])
+    else:
+        argv = sandbox(command, policy, temporary)
+    return argv, env
 
 
 def command_environment(temporary, ssh=False):
     env = {key:value for key,value in os.environ.items() if key in ('PATH','HOME','USER','LANG','LC_ALL')}
-    if ssh:
-        record = pwd.getpwuid(os.getuid())
-        env.update(HOME=record.pw_dir,USER=record.pw_name,LOGNAME=record.pw_name,
-                   PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin')
-        # The trusted helper alone receives the inherited endpoint. Ordinary
-        # shell tools never receive it; reject non-socket/foreign/stale endpoints.
+    if ssh and os.getuid() != 0 and os.getuid() == os.geteuid():
+        # Preserve the caller's HOME and PATH. Only expose an owned socket
+        # to commands with network access. No separate SSH parser or launcher.
         endpoint = os.environ.get('SSH_AUTH_SOCK','')
         try:
             info = os.stat(endpoint)
@@ -558,10 +708,8 @@ def bash(args, policy, update=None):
     timeout = args.get('timeout')
     if timeout is not None and (type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0):
         raise ValueError('Invalid command timeout')
-    ssh_args = ssh_argv(command, policy)
     with tempfile.TemporaryDirectory(prefix='pi-web-tool-') as temporary:
-        argv = ssh_args or sandbox(command, policy, temporary)
-        env = command_environment(temporary, ssh=ssh_args is not None)
+        argv, env = command_process(command, policy, temporary)
         process = subprocess.Popen(argv, cwd=policy['cwd'], env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         def kill():
@@ -742,7 +890,11 @@ def run(request, update=None):
         return fff_search(args, policy)
     if tool in ('grep','find','ls'):return search(tool,args,policy,update)
     if tool == 'command_scope':
-        return dict(details=dict(targets=command_scope(policy, args.get('write'))))
+        # Workspace-write already includes ordinary reads. Explicit read
+        # requests still pass through the same deny and symlink checks.
+        for name in args.get('read', []):
+            permitted(name, policy)
+        return dict(details=dict(targets=command_scope(policy, args.get('write', []))))
     if tool == 'file_scope':
         return dict(details=file_scope(policy, args.get('operation'), args.get('path')))
     grant = policy.get('reviewedFile')
@@ -836,9 +988,7 @@ def command_session():
     if agent_control_command(command): raise PermissionError('Models cannot control another agent or terminal')
     def emit(value): print(json.dumps(value), flush=True)
     with tempfile.TemporaryDirectory(prefix='pi-command-') as temporary:
-        ssh_args = ssh_argv(command, policy)
-        argv = ssh_args or sandbox(command, policy, temporary)
-        env = command_environment(temporary, ssh=ssh_args is not None)
+        argv, env = command_process(command, policy, temporary)
         env['TERM'] = 'xterm-256color' if args.get('tty') else 'dumb'
         master,slave=pty.openpty() if args.get('tty') else (None,None)
         process=subprocess.Popen(argv,cwd=policy['cwd'],env=env,stdin=slave if slave is not None else subprocess.PIPE,
@@ -890,6 +1040,12 @@ def command_session():
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == '--lease':
+            writer_lease(sys.argv[2])
+            sys.exit(0)
+        if len(sys.argv) == 4 and sys.argv[1] == '--service-policy':
+            print(json.dumps(codex_service_policy(sys.argv[2], sys.argv[3])))
+            sys.exit(0)
         if sys.argv[1:] == ['--command-session']:
             command_session();sys.exit(0)
         if len(sys.argv) >= 7 and sys.argv[1] == '--linux-sandbox':

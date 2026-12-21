@@ -1,5 +1,5 @@
-import {commandRequest, dangerousCommand, ruleDecision} from './pi-context/command-policy.mjs';
-import {evidenceUnchanged,reviewFailureCode,serviceAllowed} from './pi_permission_review.mjs';
+import {commandDecision, commandRequest, dangerousCommand, ruleDecision} from './pi-context/command-policy.mjs';
+import {evidenceUnchanged,isFullAccess,reviewFailureCode,serviceAllowed,sensitiveReviewInput} from './pi_permission_review.mjs';
 import {readFileSync,mkdirSync,writeFileSync,existsSync,realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import path from 'node:path';
@@ -48,28 +48,22 @@ export function executeTool(policy,name,args,signal,onUpdate) {
 // Match the Codex command contract: ordinary commands stay within the selected
 // policy; an explicit, one-call escalation needs a separate approval. These
 // arguments are requests, never authority supplied directly to the helper.
+const scopePaths = {type:'array', items:{type:'string', minLength:1, maxLength:4096}};
 export const commandPermissionProperties={
-  sandbox_permissions:{type:'string',enum:['use_default','require_escalated'],description:'Use the selected permissions, or request expanded filesystem/network access for this command only. Private agent paths and foreign-session controls stay blocked.'},
+  sandbox_permissions:{type:'string',enum:['use_default','with_additional_permissions','require_escalated'],
+    description:'Use the sandbox, request specific permissions or request one reviewed command outside workspace limits.'},
   additional_permissions:{
     type:'object', additionalProperties:false,
-    description:'With require_escalated, request network and/or exact additional writable files. Omitted means network only. Use write or edit for external file changes where possible.',
+    description:'Limit this command to the requested additional paths or network. Prefer this to broad escalation.',
     properties:{
-      network:{type:'boolean'},
-      write:{type:'array',minItems:1,maxItems:8,items:{type:'string',minLength:1,maxLength:4096}}
+      network:{anyOf:[{type:'boolean'}, {type:'object', additionalProperties:false,
+        required:['enabled'], properties:{enabled:{type:'boolean'}}}]},
+      write:scopePaths,
+      file_system:{type:'object',additionalProperties:false,properties:{read:scopePaths,write:scopePaths}}
     }
   },
   justification:{type:'string',minLength:1,maxLength:2000,description:'Explain why this command needs expanded permissions; shown before approval.'}
 };
-export function trustedCommand(command){
-  // Deliberately small, syntax-free allowlist. Quoting/operators/substitution,
-  // option-based execution (find -exec, git -c, pagers, etc.) need review in
-  // Untrusted mode; On request does not use this heuristic.
-  if(typeof command!=='string' || !command.trim() || /[^a-zA-Z0-9_./ :@=,+%-]/.test(command))return false;
-  const words=command.trim().split(/\s+/);
-  if(words.length===1 && ['pwd','whoami'].includes(words[0]))return true;
-  if(words[0]==='git')return words.length===2 && ['status','rev-parse'].includes(words[1]) || command.trim()==='git diff --no-ext-diff --no-textconv';
-  return ['ls','cat','head','tail','wc'].includes(words[0]) && words.slice(1).every(word=>!word.startsWith('--') || ['--','--help','--version'].includes(word));
-}
 const fileMutations = new Set(['write', 'edit']);
 
 // Local calls need no extra helper process or AI round trip. The Python
@@ -132,6 +126,8 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
   // Never share an approval. An overlapping or previously declined operation
   // in this user turn may only be blocked, never authorized from this set.
   const pendingOrDeclined = new Set();
+  const sessionApprovals = new Set();
+  let approvalOwner;
   const outcomes = [];
   let consecutiveDenials = 0;
   let interrupted = false;
@@ -148,7 +144,11 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     ctx.abort?.();
   }
   const clear = (reset = false) => {
-    if (reset) denials.clear();
+    if (reset) {
+      denials.clear();
+      sessionApprovals.clear();
+      approvalOwner = undefined;
+    }
     revision++;
     grants.clear();
     pendingOrDeclined.clear();
@@ -156,7 +156,7 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     consecutiveDenials = 0;
     interrupted = false;
   };
-  const requested=input=>input?.sandbox_permissions==='require_escalated';
+  const requested = input => ['require_escalated','with_additional_permissions'].includes(input?.sandbox_permissions);
   function resolve(id,name,input,expandedInput=false){
     const current=getPolicy();
     const grant = grants.get(id);
@@ -169,19 +169,17 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
       throw new Error('Reviewed script changed before execution; request approval again. No command was started.');
     if (grant.file) return {...current, reviewedFile:grant.file};
     if (!grant.expansion) return current;
-    const {host, ssh, network, targets} = grant.expansion;
+    const {host, network, targets, approvedCommand} = grant.expansion;
     if (host) return {...current, ...host.grant};
-    if (ssh) return {...current, sshAccess:true};
-    // Preserve the original sandbox mode. These attributes live only on the
-    // private packet for the reviewed child, never on a turn or session.
-    return {...current, networkAccess:network, ...(targets.length ? {reviewedTargets:targets} : {})};
+    // Only the private packet for this child can carry the expanded profile.
+    return {...current, networkAccess:network, approvedCommand,
+      ...(targets.length ? {reviewedTargets:targets} : {})};
   }
   // All operations that need a decision use this path. Only resolve() can
   // spend a command grant. A service decision can never expand the sandbox.
   async function decide(event,ctx,request,unchanged) {
     const {policy, reason, details, service} = request;
-    const automatic = policy.approval === 'auto-review';
-    const publicQuery = service?.kind === 'public-search';
+    const automatic = policy.approval === 'auto-review' && request.rule !== 'prompt-user';
     const stopped = () => interrupted || ctx.signal?.aborted || !unchanged();
     const stale = {block:true, reason:'Permissions changed or approval cancelled. Nothing was executed.'};
     const skip = ' Skip this action and continue independent authorized work; do not stop the task or repeatedly request this same action.';
@@ -195,6 +193,28 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     // call with the same canonical input, scope, source hashes and owner may
     // consume it. Recheck the engine policy and sandbox on every attempt.
     const owner = binding(ctx);
+    const session = ctx.sessionManager?.getSessionId?.();
+    let sessionKey;
+    if (session && service?.kind === 'mcp' && service.rememberKey) {
+      sessionKey = fingerprint(owner, toolName, service.rememberKey);
+    } else if (session && !automatic && request.rule !== 'prompt-user' && !service && !request.scope?.host) {
+      // Session decisions never cross owners, modes, workspaces or tools.
+      // Recompute the resolved file/command scope on every invocation.
+      if (command != null) {
+        sessionKey = fingerprint(owner, toolName, canonical({
+          command, tty:!!input.tty, sandbox:input.sandbox_permissions || 'use_default',
+          permissions:input.additional_permissions, scope:request.scope, rule:request.rule
+        }));
+      } else if (request.file && !input.then_run) {
+        sessionKey = fingerprint(owner, toolName, request.file.path);
+      }
+    }
+    if (approvalOwner !== owner) {
+      sessionApprovals.clear();
+      approvalOwner = owner;
+    }
+    if (sessionKey && sessionApprovals.has(sessionKey) && !stopped())
+      return {evidence:[]};
     const identity = fingerprint(toolName, canonical(input), canonical({
       file:request.file, service, expansion:request.scope, rule:request.rule
     }));
@@ -208,10 +228,14 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
       pendingOrDeclined.delete(decisionKey);
       if (!evidenceUnchanged(prior.evidence,policy)) return stale;
     }
+    if (pendingOrDeclined.has(decisionKey)) return duplicate;
     let evidence = [];
     let title = reason;
     let fallback = '';
     if (automatic) {
+      // Reserve the action before contacting the reviewer. An overlapping
+      // invocation cannot reuse or spend another tool call's decision.
+      pendingOrDeclined.add(decisionKey);
       let verdict;
       try {
         verdict = await review(event,ctx,retry ? {...request,userApprovedRetry:true} : request);
@@ -230,6 +254,8 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
         event.webPermissionReview = {status:'unavailable',reason:code};
         recordReview('unavailable',ctx);
         return {block:true,reason:'Automatic review failed ('+code+'). Nothing was executed.'+skip};
+      } finally {
+        pendingOrDeclined.delete(decisionKey);
       }
       if (stopped()) return stale;
       const status = verdict.requiresApproval ? 'ask' : verdict.allowed ? 'allow' : 'block';
@@ -239,11 +265,9 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
         pendingOrDeclined.add(decisionKey);
         return {block:true,reason:'The reviewer still needs more information. Nothing was executed. '+verdict.reason+skip};
       }
-      if (status === 'block' || (publicQuery && status !== 'allow')) {
-        if (status === 'block') pendingOrDeclined.add(decisionKey);
-        // A connector's mandatory consent, sensitive data and public search
-        // cannot be turned into general permissions by a retry.
-        if ((!prior || retry) && status === 'block' && !publicQuery && !service?.requireConsent &&
+      if (status === 'block') {
+        pendingOrDeclined.add(decisionKey);
+        if ((!prior || retry) &&
             ctx.sessionManager?.getSessionId?.() && policy.scope !== 'study' &&
             details.length <= 16000 && JSON.stringify(input).length <= 4000) {
           const display = Object.freeze({id:randomUUID(), command:details,
@@ -252,12 +276,9 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
           denials.set(display.id,{key:identity,owner,display,evidence});
           showDenial?.(ctx,display);
         }
-        const prefix = status === 'ask' ? 'Public search needs further authorization. ' : 'Automatic review denied this tool call. ';
-        return {block:true,reason:prefix+verdict.reason+' It was not approved; nothing was executed.'+skip};
+        return {block:true,reason:'Automatic review denied this tool call. '+verdict.reason+' It was not approved; nothing was executed.'+skip};
       }
-      if (pendingOrDeclined.has(decisionKey)) return duplicate;
-      if (status === 'allow' && !service?.requireConsent) return {evidence};
-      // An AI ask and an explicit connector consent share one dialog.
+      if (status === 'allow') return {evidence};
       if (status === 'ask') {
         fallback = 'Automatic review requested human approval; it was declined or cancelled. ';
         title = 'Automatic review requests your approval. '+verdict.reason+'\n'+reason;
@@ -267,18 +288,49 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     }
     if (stopped()) return stale;
     if (!evidenceUnchanged(evidence,policy)) return {block:true,reason:'Reviewed script changed during approval; nothing was executed.'};
-    if (pendingOrDeclined.has(decisionKey)) return duplicate;
     pendingOrDeclined.add(decisionKey);
-    let accepted;
+    if (ctx.hasUI === false) return {block:true,reason:'User approval is required but no interactive session is available.'};
+    let accepted, remember = false;
     try {
-      accepted = await ctx.ui.confirm(title,details);
+      if (sessionKey && typeof ctx.ui.select === 'function') {
+        const choices = ['Allow once', 'Allow this session', 'Decline'];
+        const reply = await ctx.ui.select(title + '\n' + details, choices);
+        remember = reply === choices[1];
+        accepted = remember || reply === choices[0];
+      } else {
+        accepted = await ctx.ui.confirm(title,details);
+      }
     } catch {
       return {block:true,reason:fallback+'Approval did not complete; nothing was executed.'};
     }
     if (stopped()) return stale;
     if (accepted !== true) return {block:true,reason:fallback+'This tool call was not approved; nothing was executed.'+(automatic ? skip : '')};
+    if (remember && sessionKey && approvalOwner === owner && sessionApprovals.size < 256)
+      sessionApprovals.add(sessionKey);
     pendingOrDeclined.delete(decisionKey);
     return {evidence};
+  }
+
+  function canRequestExtension(policy,name) {
+    return serviceAllowed(policy,'installed-extension',name);
+  }
+
+  // Installed tools use one decision for the verified source and exact input.
+  // Manual mode and an explicit reviewer "ask" both use the native prompt.
+  async function authorizeExtension(event,ctx,source,valid) {
+    const policy = getPolicy();
+    const target = event.toolName;
+    const input = JSON.stringify(event.input ?? {});
+    const manual = !isFullAccess(policy) && policy.approval !== 'auto-review';
+    if (!canRequestExtension(policy,target) || !valid() || input.length > 16000 ||
+        sensitiveReviewInput(event.input) || (manual && ctx.hasUI === false))
+      return {block:true,reason:'Cannot obtain permission for this installed extension.'};
+    return authorizeService(event,ctx,{
+      policy,valid,
+      service:{kind:'installed-extension',target,source},
+      reason:'Allow this installed Pi extension to run once outside the file and shell sandbox?',
+      details:target + '\n' + source + '\n' + input
+    });
   }
 
   async function authorizeService(event,ctx,request) {
@@ -293,8 +345,11 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     const key = fingerprint(event.toolName,event.input,current);
     const unchanged = () => before === revision && getPolicy() === current && event.toolCallId === callId &&
       key === fingerprint(event.toolName,event.input,current) && request.valid();
-    const decision = await decide(event,ctx,request,unchanged);
-    if (decision.block) return decision;
+    // Keep the same identity, source and cancellation checks for direct calls.
+    if (request.service.kind !== 'installed-extension' || !isFullAccess(current)) {
+      const decision = await decide(event,ctx,request,unchanged);
+      if (decision.block) return decision;
+    }
     if (interrupted || !unchanged() || ctx.signal?.aborted) return {block:true,reason:'The service request changed or was cancelled.'};
   }
 
@@ -306,7 +361,7 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     if (input.additional_permissions !== undefined && !requested(input))
       return {block:true, reason:'Additional permissions need an explicit escalation.'};
     const escalation=requested(input);
-    if(input.sandbox_permissions!==undefined && !['use_default','require_escalated'].includes(input.sandbox_permissions))
+    if(input.sandbox_permissions!==undefined && input.sandbox_permissions !== 'use_default' && !escalation)
       return {block:true,reason:'Invalid sandbox_permissions request.'};
     if(escalation && (typeof command!=='string' || !command.trim() || command.length>16000 || typeof event.toolCallId!=='string' || !event.toolCallId || typeof input.justification!=='string' || !input.justification.trim() || input.justification.length>2000))
       return {block:true,reason:'Expanded permissions require a command, tool-call ID and justification.'};
@@ -326,14 +381,16 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     }
     if (rule === 'forbidden' || rule === 'unavailable')
       return {block:true, reason:rule === 'forbidden' ? 'A user command rule forbids this operation.' : 'Command rules could not be checked.'};
-    const needsCommandReview = isDangerous || rule === 'prompt';
+    const decisionForCommand = command == null ? undefined
+      : commandDecision(rule, isDangerous, current, escalation);
+    const needsCommandReview = decisionForCommand && decisionForCommand !== 'allow';
     if (needsCommandReview && current.approval === 'never')
       return {block:true,reason:'The command needs review, which is unavailable under Never.'};
     let file;
     if (fileMutations.has(name) && current.mode !== 'danger-full-access') {
       if (current.mode === 'read-only')
         return {block:true,reason:'Read-only permissions prohibit file changes.'};
-      if (current.approval !== 'never' && needsWriteScopeCheck(current.cwd, input.path)) {
+      if (current.approval !== 'never' && (current.readOnlyRoots?.length || needsWriteScopeCheck(current.cwd, input.path))) {
         const before = revision;
         const original = fingerprint(name, input, current);
         try {
@@ -353,8 +410,9 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     }
     const passive=name==='write_stdin' && (!input.chars || input.terminate===true);
     const routine=['read','grep','find','fff_search','ls','workspace_view','request_user_input','request_user_input_async','tool_search','pi_tool_search','call_tool'].includes(name);
-    const strict=current.approval==='untrusted' && !routine && !passive && !(command !== null && (trustedCommand(command) || rule === 'allow'));
-    if (!file && !escalation && !escalatedInput && !strict && !needsCommandReview) return;
+    const strict = current.approval === 'untrusted' && !routine && !passive &&
+      (fileMutations.has(name) || command == null);
+    if (!file && !escalation && !escalatedInput && !strict && !needsCommandReview && !isDangerous) return;
     if (!event.toolCallId) return {block:true,reason:'A reviewed action needs a tool-call ID.'};
     const before=revision,key=fingerprint(name,input,current);
     const reason = file ? 'Allow one ' + name + ' outside the writable area?' : escalation?'Allow expanded permissions for this command?':escalatedInput?'Allow input to this expanded-permission command?':'Allow this tool call?';
@@ -368,22 +426,24 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     let description = file ? [file.path, file.exists ? 'Existing file' : 'New file'].join('\n') : '';
     if (escalation) {
       try {
-        const {network,write} = commandRequest(input,current);
-        const ssh = /^(?:\/usr\/bin\/)?ssh\s/.test(command.trim());
+        const {network, read, write, approvedCommand} = commandRequest(input,current);
         const host = hostOperation?.(name, command);
         let targets = [];
-        if (ssh && !network) throw new Error('SSH requires network access.');
-        if (write.length) {
-          if (ssh || host) throw new Error('Host operations cannot combine with file grants.');
-          const result = await executeTool(current, 'command_scope', {write}, ctx.signal);
+        if (host && !approvedCommand) throw new Error('Host operations cannot combine with scoped grants.');
+        if (read.length || write.length) {
+          const result = await executeTool(current, 'command_scope', {read,write}, ctx.signal);
           targets = result.details?.targets;
-          if (!Array.isArray(targets) || targets.length !== write.length || targets.some(t => !path.isAbsolute(t.path)))
-            throw new Error('Invalid command scope.');
+          if (!Array.isArray(targets) || targets.length !== write.length ||
+              targets.some(t => !path.isAbsolute(t.path))) throw new Error('Invalid command scope.');
         }
-        expansion = {host, ssh, network, targets};
-        description = host?.description || (ssh
-          ? 'SSH host capability: system client with existing member configuration. No trust changes, agent forwarding, or local shell.'
-          : [network ? 'Network access.' : 'No extra network access.', ...targets.map(t => 'Write: ' + t.path)].join('\n'));
+        // An existing prefix may authorize this invocation. It cannot by
+        // itself authorize an unspecified, unrestricted filesystem expansion.
+        expansion = {host, network, targets, approvedCommand:approvedCommand && rule !== 'allow'};
+        description = host?.description || [
+          network ? 'Network access.' : 'No extra network access.',
+          expansion.approvedCommand ? 'Write access outside the workspace for this command only.' : '',
+          ...read.map(name => 'Read: ' + name), ...targets.map(t => 'Write: ' + t.path)
+        ].filter(Boolean).join('\n');
       } catch (error) {
         return {block:true,reason:error.message};
       }
@@ -392,24 +452,26 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
       description, input.justification || '', operation].filter(Boolean).join('\n');
     if (description) event.permissionDescription = description;
     const request = {reason,details,policy:current,description,rule,isDangerous,scope:expansion,file};
-    // A matching user rule is evidence, never an escalation or file grant.
-    // Even a previously approved prefix must reach AI review in automatic mode.
-    const decision = await decide(event,ctx,request,unchanged);
+    // An explicit command allow is already the user's decision. Never extend
+    // it to a separate file mutation, host operation, stdin or wider path request.
+    const allowedByRule = rule === 'allow' && !file && !strict && !escalatedInput &&
+      !expansion?.host && !input.additional_permissions && ['bash','exec_command'].includes(name);
+    const decision = allowedByRule ? {evidence:[]} : await decide(event,ctx,request,unchanged);
     if (decision.block) return decision;
     if (interrupted || !unchanged() || ctx.signal?.aborted)
       return {block:true,reason:'Permissions changed during approval. Request approval again; nothing was executed.'};
     const {evidence} = decision;
     if (!evidenceUnchanged(evidence,current)) return {block:true,reason:'Reviewed script changed during approval; nothing was executed.'};
-    if (file || escalation || escalatedInput || needsCommandReview || strict) {
+    if (file || escalation || escalatedInput || needsCommandReview || strict || isDangerous) {
       if(grants.size>=64)return {block:true,reason:'Too many pending command approvals.'};
       grants.set(event.toolCallId,{file,expansion,fingerprint:key,expires:Date.now()+120000,evidence,signal:ctx.signal,unchanged});
     }
   }
-  return {authorize,authorizeService,resolve,clear,listDenials,answerDenial};
+  return {authorize,authorizeService,authorizeExtension,canRequestExtension,resolve,clear,listDenials,answerDenial};
 }
 function executionPolicy(policy,permissions,id,name,args){
   if (permissions && (fileMutations.has(name) || name === 'bash')) return permissions.resolve(id,name,args);
-  if(args.sandbox_permissions==='require_escalated'){
+  if (['require_escalated','with_additional_permissions'].includes(args.sandbox_permissions)) {
     if(!permissions)throw new Error('Expanded command permissions are unavailable in this runtime.');
     return permissions.resolve(id,name,args);
   }
@@ -445,7 +507,7 @@ export const toolDefinitions=[
       properties:{path:string,content:string},required:['path','content']},
     {name:'edit',description:'Replace one exact occurrence in a permitted UTF-8 file.',
       properties:{path:string,oldText:string,newText:string},required:['path','oldText','newText']},
-    {name:'bash',description:'Run a sandboxed shell command. Use require_escalated for a single reviewed network request or specific writable files. For a configured host use standalone ssh with strict existing host keys. No forwarding or local shell composition.',
+    {name:'bash',description:'Run a sandboxed shell command. Use with_additional_permissions for specific paths or network, or require_escalated for one reviewed command.',
       properties:{command:{type:'string',minLength:1,maxLength:16000},timeout:{type:'number',exclusiveMinimum:0},...commandPermissionProperties},required:['command']}
   ];
 export function registerTools(pi,policy,fusion=false,permissions=null){

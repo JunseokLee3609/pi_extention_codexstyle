@@ -6,7 +6,7 @@ export const modes = ['read-only', 'workspace-write'];
 export const approvals = new Map([
   ['auto-review', 'Approve for me · AI review'],
   ['on-request', 'On request · ask before expanding access'],
-  ['untrusted', 'Untrusted · ask before changes and non-trusted commands'],
+  ['untrusted', 'Untrusted · ask before changes and commands without an allow rule'],
   ['never', 'Never · deny expansion without asking']
 ]);
 export const defaults = {
@@ -55,16 +55,14 @@ export function selectReviewer(model, level, getSupportedThinkingLevels) {
 
 // Only a member's installed preferences may supply new-session defaults.
 // The working directory, sandbox resources and any grant come from the runtime.
-export function sessionDefaults(agentDir, registry) {
+export function sessionDefaults(agentDir) {
   const preference = readSettings(path.join(agentDir,'pi-codex-permissions.json'));
   if (!preference) return {mode:'read-only', approval:'never', profile:''};
   const {mode, approval, reviewer} = preference;
   const result = {mode,approval,profile:''};
   if (approval === 'auto-review') {
-    if (!authenticatedReviewer(registry,reviewer.provider,reviewer.modelId)) {
-      // No authenticated default. Never substitute a different AI reviewer.
-      return {mode,approval:'on-request',profile:''};
-    }
+    // Keep the selected reviewer even when temporarily signed out. An
+    // unavailable reviewer blocks only operations that need its decision.
     result.reviewModel = reviewer.provider + '/' + reviewer.modelId;
     result.reviewEffort = reviewer.thinkingLevel;
   }
@@ -75,7 +73,15 @@ export function sessionReviewer(ctx, request, getLevels) {
   const requested = request.reviewModel || ctx.model?.provider + '/' + ctx.model?.id;
   const slash = requested.indexOf('/');
   const model = slash > 0 && authenticatedReviewer(ctx.modelRegistry, requested.slice(0,slash), requested.slice(slash+1));
-  if (!model) throw new Error('Choose an authenticated AI review model in Settings.');
+  if (!model) {
+    const provider = requested.slice(0,slash);
+    const modelId = requested.slice(slash+1);
+    const resolved = ctx.modelRegistry.find(provider,modelId);
+    if (resolved && (resolved.provider !== provider || resolved.id !== modelId))
+      throw new Error('Registry returned a different model from the authenticated AI review model requested.');
+    const reviewer = {provider, modelId, thinkingLevel:request.reviewEffort || 'off'};
+    return validate({...defaults,reviewer}).reviewer;
+  }
   const requestedLevel = request.reviewEffort || 'off';
   const supported = getLevels(model);
   const levels = ['off','minimal','low','medium','high','xhigh','max'];

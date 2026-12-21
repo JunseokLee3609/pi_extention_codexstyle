@@ -10,20 +10,23 @@ const pi = path.join(homedir(), '.local/bin/pi');
 const root = process.env.PIROOT || (existsSync(pi) ? path.resolve(realpathSync(pi), '../../..') : '');
 const skip = !root || !existsSync(path.join(root, 'dist/index.js')) || process.platform !== 'darwin';
 
-test('standalone Pi tools share the sandbox, command ownership and reviewed public searches', {skip}, async t => {
+test('standalone Pi tools share the sandbox, command ownership and public search without redundant reviews', {skip}, async t => {
   const base = await mkdtemp(path.join(tmpdir(), 'pi-terminal-'));
   const cwd = path.join(base, 'workspace');
   const agentDir = path.join(base, 'agent');
   const search = path.join(agentDir, 'web-search/v1');
   const saved = {...process.env};
   t.after(async () => {
-    for (const key of ['PI_CODING_AGENT_DIR', 'WWW_PI_POLICY_KEY', 'PI_OFFLINE']) {
+    for (const key of ['PI_CODING_AGENT_DIR', 'WWW_PI_POLICY_KEY', 'PI_OFFLINE', 'CODEX_HOME']) {
       if (key in saved) process.env[key] = saved[key];
       else delete process.env[key];
     }
     await rm(base, {recursive:true, force:true});
   });
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.CODEX_HOME = path.join(base,'codex');
+  await mkdir(process.env.CODEX_HOME, {mode:0o700});
+  await writeFile(path.join(process.env.CODEX_HOME,'config.toml'),'web_search = "live"\n');
   process.env.PI_OFFLINE = '1';
   delete process.env.WWW_PI_POLICY_KEY;
   await mkdir(cwd);
@@ -67,6 +70,11 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   const status = new Map();
   await session.bindExtensions({onError:e=>assert.fail(e.error), uiContext:{
     setStatus:(k,v)=>status.set(k,v), notify(){}, select:async(_t,options)=>{
+      if (options.includes('Allow this session')) {
+        assert.deepEqual(options, ['Allow once', 'Allow this session', 'Decline']);
+        dialogs++;
+        return confirm ? 'Allow once' : 'Decline';
+      }
       const answer = selections.length ? selections.shift() : options[0];
       if (answer === null) return undefined;
       assert(options.includes(answer));
@@ -143,7 +151,7 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   await tool('bash',{command:'echo forbidden > ../escape'},true);
   assert.equal(reviews.length,0);
   const request = {sandbox_permissions:'require_escalated',justification:'Test one reviewed operation.'};
-  await tool('bash',{...request,command:'echo forbidden > ../escape'},true);
+  await tool('bash',{...request,additional_permissions:{network:true},command:'echo forbidden > ../escape'},true);
   assert.equal(existsSync(path.join(base,'escape')),false);
   assert.deepEqual(reviews,[{id:'gpt-6-luna',reasoning:'medium',tool:'bash'}]);
   verdict = 'block';
@@ -182,9 +190,9 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   for (const name of ['ketch_search','ketch_search','arxiv_search','openalex_search']) {
     assert.match((await tool(name,{query:'test'})).text,/fixture (web|paper)/);
   }
-  assert.equal(reviews.filter(r=>r.tool==='ketch_search').length,2);
+  assert.equal(reviews.filter(r=>r.tool==='ketch_search').length,0);
   verdict = 'ask';
-  await tool('ketch_search',{query:'test'},true);
+  assert.match((await tool('ketch_search',{query:'test'})).text,/fixture web/);
   assert.equal(dialogs,0);
   verdict = 'allow';
 
@@ -214,7 +222,7 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   const result = session.messages.find(item=>item.role==='toolResult' && item.toolName==='pi_codemode');
   const output = result.content.map(part=>part.text).join('\n');
   assert.match(output,/undefined[\s\S]*changed[\s\S]*fixture web[\s\S]*nested fixture decision/);
-  assert.equal(reviews.filter(r=>r.tool==='ketch_search').length,4);
+  assert.equal(reviews.filter(r=>r.tool==='ketch_search').length,0);
   assert.equal(reviews.at(-1).tool,'write');
   assert.equal(dialogs,0);
   assert.equal(existsSync(path.join(base,'escape')),false);
@@ -244,11 +252,13 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   assert.match((await tool('read',{path:'../neighbor'})).text,/external fixture/);
   assert.notEqual(reviews.at(-1).tool,'read');
   await tool('ketch_search',{query:'test'});
-  assert.deepEqual(reviews.at(-1),{id:'gpt-6-astra',tool:'ketch_search',reasoning:'low'});
+  assert.equal(reviews.filter(item => item.tool === 'ketch_search').length, 0);
+  await tool('write',{path:'../escape',content:'restricted'},true);
+  assert.deepEqual(reviews.at(-1),{id:'gpt-6-astra',tool:'write',reasoning:'low'});
   const automaticCount = reviews.length;
   selections.push('Approval policy','On request · ask before expanding access');
   await configure('');
-  assert(!session.getActiveToolNames().includes('ketch_search'));
+  assert(session.getActiveToolNames().includes('ketch_search'));
   assert.match((await tool('read',{path:'../neighbor'})).text,/external fixture/);
   await tool('write',{path:'../declined',content:'blocked'},true);
   assert.equal(dialogs,1);
@@ -262,16 +272,16 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   assert.equal(dialogs,2);
   confirm = false;
   await configure('approval untrusted');
-  await tool('bash',{command:'pwd'});
-  assert.equal(dialogs,2);
+  await tool('bash',{command:'pwd'},true);
+  assert.equal(dialogs,3);
   await tool('write',{path:'inside',content:'no'},true);
   await tool('bash',{command:'touch denied'},true);
   assert(!existsSync(path.join(cwd,'denied')));
-  assert.equal(dialogs,4);
+  assert.equal(dialogs,5);
   await configure('approval never');
   assert.match((await tool('read',{path:'../neighbor'})).text,/external fixture/);
   await tool('bash',{...request,command:'touch denied'},true);
-  assert.equal(dialogs,4);
+  assert.equal(dialogs,5);
   assert.equal(reviews.length,automaticCount);
   await configure('approval auto-review');
   assert(session.getActiveToolNames().includes('ketch_search'));
