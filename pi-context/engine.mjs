@@ -64,7 +64,13 @@ function registerCodemode(pi, factory, name) {
         prepareLoadout(loadout) {
           const result = tool.prepareLoadout(loadout);
           const {codemode, ...other} = result.descriptions;
-          return {...result, descriptions:{...other,[name]:codemode}};
+          // The first request projects the recorded loadout before turn_start.
+          // Also hide old native declarations when resuming that transcript.
+          return {
+            ...result,
+            descriptions:{...other,[name]:codemode},
+            hiddenDeclarations:[...(result.hiddenDeclarations ?? []), 'codemode']
+          };
         }
       });
     }
@@ -257,6 +263,17 @@ export function registerEngine(pi, options) {
   // A new user prompt can follow direct SDK tool calls without an agent_end.
   // Revoke turn-only decisions here as well, preserving session approvals.
   pi.on('before_agent_start', () => clear());
+  // MCP discovery can reactivate Pi's built-ins after the session loadout
+  // has been set. Keep connected tools, and prefer the managed entry points.
+  pi.on('turn_start', () => {
+    const active = pi.getActiveTools();
+    const duplicates = new Set();
+    if (active.includes(codemodeName)) duplicates.add('codemode');
+    if (active.includes(discovery)) duplicates.add('tool_search');
+    if (active.some(name => duplicates.has(name))) {
+      pi.setActiveTools(active.filter(name => !duplicates.has(name)));
+    }
+  });
   pi.on('agent_end', () => clear());
   pi.on('session_shutdown', () => clear(true));
   return {

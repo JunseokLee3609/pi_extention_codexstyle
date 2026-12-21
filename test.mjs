@@ -220,8 +220,14 @@ test('standalone Pi tools share the sandbox, command ownership and public search
     stream.end();
     return stream;
   };
+  // Native MCP discovery adds these back when it connects indirect tools.
+  session.setActiveToolsByName([...session.getActiveToolNames(), 'codemode', 'tool_search']);
+  assert(session.getActiveToolNames().includes('codemode'));
+  assert(session.getActiveToolNames().includes('tool_search'));
   await session.prompt('Fixture only',{expandPromptTemplates:false});
-  assert(!session.getActiveToolNames().includes('codemode'));
+  const active = session.getActiveToolNames();
+  assert(active.includes('pi_codemode') && active.includes('pi_tool_search'));
+  assert(!active.includes('codemode') && !active.includes('tool_search'));
   const result = session.messages.find(item=>item.role==='toolResult' && item.toolName==='pi_codemode');
   const output = result.content.map(part=>part.text).join('\n');
   assert.match(output,/undefined[\s\S]*changed[\s\S]*fixture web[\s\S]*nested fixture decision/);

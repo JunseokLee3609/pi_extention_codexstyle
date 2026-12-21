@@ -144,7 +144,9 @@ export function registerParityTools(pi, {asyncQuestions=true, discovery='tool_se
     execute:async(_id,args,_signal,_update,ctx)=>{
       return asyncQuestionResult(args.questions,ctx?.sessionManager?.getSessionId());
     }});
-  pi.registerTool({name:discovery,label:'Find tools',description:'Find connected MCP/app tools and resource readers by words. Returns exact schemas for call_tool. Missing services require Pi MCP configuration/sign-in; Codex credentials are not copied.',
+  pi.registerTool({name:discovery,label:'Find tools',
+    prepareLoadout:() => ({hiddenDeclarations:discovery === 'tool_search' ? [] : ['tool_search']}),
+    description:'Find connected MCP/app tools and resource readers by words. Returns exact schemas for call_tool. Missing services require Pi MCP configuration/sign-in; Codex credentials are not copied.',
     parameters:{type:'object',additionalProperties:false,properties:{query:{type:'string',maxLength:200}},required:['query']},
     execute:async(_id,args,signal)=>{
       const words=args.query.toLowerCase().split(/\s+/).filter(Boolean);
