@@ -11,10 +11,8 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import {registerViewerCompaction} from './compaction.mjs';
 import {createGoalAdapter} from '../pi_goal_adapter.mjs';
-import {registerSearchTools} from '../search/index.mjs';
-import {reviewCommand, reviewFailureCode} from '../pi_permission_review.mjs';
-import {registerShellTools} from '../pi_shell_adapter.mjs';
-import {createCommandPermissions, pinHelper, registerTools} from '../pi_tool_adapter.mjs';
+import {pinHelper} from '../pi_tool_adapter.mjs';
+import {registerEngine} from './engine.mjs';
 
 const entry = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(entry), '..');
@@ -23,8 +21,9 @@ function terminalRuntime(agentDir) {
   const python = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3'].find(existsSync);
   if (!python) throw new Error('Pi Context requires Python 3.');
   const helper = pinHelper(path.join(root, 'pi_tools.py'), agentDir);
-  const searchRoot = path.join(agentDir, 'web-search/v1');
-  return {python, helper, searchRoot};
+  const bundle = path.join(root, 'public-search',process.platform + '-' + process.arch);
+  const searchRoot = existsSync(bundle) ? bundle : path.join(agentDir,'web-search/v1');
+  return {python, helper, searchRoot, bundledSearch:true};
 }
 
 function registerQuestions(pi) {
@@ -107,27 +106,6 @@ function registerGoals(pi) {
   return goals;
 }
 
-// The CLI reserves 'codemode' for its built-in, which also exposes models.*.
-// Use Pi's executor with the restricted options and a distinct registration.
-// Keep Pi's original label and move its generated tool description with it.
-function registerSandboxedCodemode(pi) {
-  const name = 'pi_codemode';
-  const factory = createCodemodeExtension({models:false, mode:'on', inlineBudget:450});
-  factory({
-    ...pi,
-    registerTool(tool) {
-      pi.registerTool({
-        ...tool, name,
-        prepareLoadout(loadout) {
-          const result = tool.prepareLoadout(loadout);
-          const {codemode, ...other} = result.descriptions;
-          return {...result, descriptions:{...other, [name]:codemode}};
-        }
-      });
-    }
-  });
-}
-
 export default function piContext(pi) {
   // Viewer sessions own their tools, branch projection, and approval transport.
   if (process.env.WWW_PI_POLICY_KEY) return;
@@ -136,34 +114,46 @@ export default function piContext(pi) {
   const privateRoots = [agentDir, process.env.CODEX_HOME, root].filter(Boolean);
   let policy = {
     scope:'terminal', cwd:realpathSync(process.cwd()), mode:'read-only', approval:'never',
-    runtime, privateRoots
+    runtime, privateRoots, skillHomes:[agentDir,process.env.CODEX_HOME].filter(Boolean)
   };
   const getPolicy = () => policy;
-  const permissions = createCommandPermissions(getPolicy, async (event, ctx, request) => {
-    const audit = {version:1, toolCallId:event.toolCallId, source:'automatic', tool:event.toolName};
-    try {
-      const result = await reviewCommand(ctx, event, request, usage => Object.assign(audit, usage));
-      audit.verdict = result.requiresApproval ? 'ask' : result.allowed ? 'allow' : 'block';
-      return result;
-    } catch (error) {
-      audit.verdict = 'unavailable';
-      audit.failureCode = reviewFailureCode(error);
-      throw error;
-    } finally {
-      pi.appendEntry('web_permission_review', audit);
-    }
-  });
-  // Use the sandbox's then_run implementation. Registering a second copy
-  // of native edit/write would let a load-order change select the wrong tool.
-  registerTools(pi, getPolicy, true, permissions);
   registerObservationPack(pi);
   registerEvidencePreservingReducer(pi, {reducerProvider:'openai-codex', reducerModel:'gpt-6-luna'});
   registerOnlineContextCompact(pi, 12.5);
-  const shells = registerShellTools(pi, getPolicy, permissions);
-  const search = registerSearchTools(pi, getPolicy, permissions);
   const goals = registerGoals(pi);
   registerQuestions(pi);
-  registerSandboxedCodemode(pi);
+  const engine = registerEngine(pi,{
+    getPolicy,agentDir,entry,codemode:createCodemodeExtension,codemodeName:'pi_codemode',fusion:true,
+    discovery:'pi_tool_search', projectGraph:agentDir === path.join(process.env.HOME,'.pi/agent'),
+    sol:{
+      accepts(tool) {
+        if (!['obs_recall','update_plan'].includes(tool?.name)) return false;
+        const file = tool.sourceInfo?.path;
+        return file && path.isAbsolute(file) && realpathSync(file) === realpathSync(entry);
+      },
+      validate(event,ctx) {
+        if (event.toolName === 'obs_recall' && !canRecall(ctx,event.input.id))
+          return {block:true,reason:'Observation is missing or belongs to another session.'};
+      }
+    }
+  });
+  pi.registerCommand('approve', {
+    description:'Approve one retry of a recent automatic review denial',
+    async handler(args,ctx) {
+      if (args.trim() || !ctx.hasUI) throw new Error('Use /approve in an interactive session.');
+      const denials = engine.permissions.listDenials(ctx);
+      if (!denials.length) return ctx.ui.notify('No recent AI-denied actions in this chat.','info');
+      const labels = denials.map((entry,index) => (index + 1) + '. ' + entry.reason);
+      const selected = await ctx.ui.select('Select a denied action', labels);
+      const entry = denials[labels.indexOf(selected)];
+      if (!entry) return;
+      const allow = await ctx.ui.confirm('Allow one retry?', entry.command + '\n\n' + entry.reason);
+      if (allow === true) {
+        engine.permissions.answerDenial(ctx, entry.id, true);
+        ctx.ui.notify('One retry approved. No command was started.', 'info');
+      }
+    }
+  });
   let instructions = '';
   function canRecall(ctx, id) {
     if (!/^obs_[a-f0-9]{24}$/.test(id)) return false;
@@ -185,43 +175,11 @@ export default function piContext(pi) {
     if (instructions) return {systemPrompt:event.systemPrompt + '\n\n' + instructions};
   });
 
-  // Do not trust a same-named built-in or third-party tool, even inside codemode.
-  function owned(tool) {
-    const source = tool?.sourceInfo?.path;
-    return source && path.isAbsolute(source) && realpathSync(source) === realpathSync(entry);
-  }
-  function activate() {
-    const active = new Set(search.active(policy));
-    const names = pi.getAllTools().filter(tool => owned(tool) &&
-      (!search.has(tool.name) || active.has(tool.name))).map(tool => tool.name);
-    pi.setActiveTools(names);
-  }
-  function reset() {
-    permissions.clear();
-    search.reset();
+  registerPermissions(pi,agentDir,getPolicy,(settings,cwd,ctx) => {
+    engine.clear(true);
     instructions = '';
-  }
-  registerPermissions(pi, agentDir, getPolicy, (settings, cwd) => {
-    reset();
-    policy = {...policy, ...settings, cwd:realpathSync(cwd)};
-    shells.reconcile();
-    activate();
+    policy = {...policy,...settings,cwd:realpathSync(cwd)};
+    engine.activate(ctx);
   });
-  pi.on('session_shutdown', reset);
-  pi.on('agent_end', () => {
-    permissions.clear();
-    search.clear();
-  });
-  pi.on('tool_call', (event, ctx) => {
-    const tool = pi.getAllTools().find(item => item.name === event.toolName);
-    if (!owned(tool)) return {block:true, reason:'This tool is outside the terminal sandbox.'};
-    if (event.toolName === 'obs_recall' && !canRecall(ctx, event.input.id))
-      return {block:true, reason:'Observation is missing or belongs to another session.'};
-    if (search.has(event.toolName)) return search.approve(event, ctx);
-    if (policy.mode === 'read-only' && ['write','edit'].includes(event.toolName))
-      return {block:true, reason:'Read-only permissions prohibit file changes.'};
-    return permissions.authorize(event, ctx, {
-      escalatedInput:event.toolName === 'write_stdin' && shells.requiresInputApproval(event.input)
-    });
-  });
+  pi.on('tool_call',(event,ctx) => engine.authorize(event,ctx));
 }

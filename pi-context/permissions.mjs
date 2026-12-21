@@ -1,44 +1,8 @@
 import {randomUUID} from 'node:crypto';
-import {lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
+import {renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {getSupportedThinkingLevels} from '@earendil-works/pi-ai';
-import {authenticatedReviewer} from '../pi_permission_review.mjs';
-
-const modes = ['read-only', 'workspace-write'];
-const approvals = new Map([
-  ['auto-review', 'Approve for me · AI review'],
-  ['on-request', 'On request · ask before expanding access'],
-  ['untrusted', 'Untrusted · ask before changes and non-trusted commands'],
-  ['never', 'Never · deny expansion without asking']
-]);
-const defaults = {
-  mode:'workspace-write',
-  approval:'auto-review',
-  reviewer:{provider:'openai-codex', modelId:'gpt-6-luna', thinkingLevel:'medium'}
-};
-
-function validate(settings) {
-  const {mode, approval, reviewer} = settings;
-  if (!modes.includes(mode) || !approvals.has(approval)) throw new Error('Invalid permission mode or approval policy.');
-  const {provider, modelId, thinkingLevel} = reviewer;
-  if (![provider, modelId].every(value => typeof value === 'string' && /^[^\s\p{Cc}]{1,512}$/u.test(value)) ||
-      provider.includes('/') || !['off','minimal','low','medium','high','xhigh','max'].includes(thinkingLevel))
-    throw new Error('Invalid reviewer settings.');
-  // Persist only these preferences. Paths, grants and session state are never restored.
-  return {mode, approval, reviewer:{provider, modelId, thinkingLevel}};
-}
-
-function readSettings(file) {
-  try {
-    const stat = lstatSync(file);
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o022) || stat.size > 8192)
-      throw new Error('Invalid permission file');
-    return validate(JSON.parse(readFileSync(file, 'utf8')));
-  } catch (error) {
-    if (error.code === 'ENOENT') return validate(defaults);
-    return null;
-  }
-}
+import {modes, approvals, defaults, validate, readSettings, reviewModel, selectReviewer} from './settings.mjs';
 
 function saveSettings(file, settings) {
   const temporary = file + '.' + randomUUID();
@@ -60,21 +24,6 @@ function describe(policy) {
     policy.approval === 'auto-review'
       ? nameOf(policy.reviewer) + ' · ' + policy.reviewer.thinkingLevel
       : 'AI review and public search off'].join('\n');
-}
-
-function reviewModel(registry, name) {
-  const slash = name.indexOf('/');
-  const provider = slash === -1 ? 'openai-codex' : name.slice(0, slash);
-  const modelId = name.slice(slash + 1);
-  const model = authenticatedReviewer(registry, provider, modelId);
-  if (!model) throw new Error('Reviewer unavailable. Use /login and choose an available model.');
-  return model;
-}
-
-function selectReviewer(model, level) {
-  const levels = getSupportedThinkingLevels(model);
-  if (!levels.includes(level)) throw new Error('Supported review effort: ' + levels.join(', '));
-  return {provider:model.provider, modelId:model.id, thinkingLevel:level};
 }
 
 async function choose(policy, ctx) {
@@ -101,7 +50,7 @@ async function choose(policy, ctx) {
   }
   const model = reviewModel(registry, name);
   const effort = await ctx.ui.select('Review effort · ' + name, getSupportedThinkingLevels(model));
-  if (effort) return {...policy,reviewer:selectReviewer(model,effort)};
+  if (effort) return {...policy,reviewer:selectReviewer(model,effort,getSupportedThinkingLevels)};
 }
 
 function parse(args, policy, ctx) {
@@ -109,11 +58,11 @@ function parse(args, policy, ctx) {
   if (modes.includes(key) && !value) return {...policy,mode:key};
   if (key === 'approval' && approvals.has(value) && !level) return {...policy,approval:value};
   if (key === 'reviewer' && value && !extra) {
-    const reviewer = selectReviewer(reviewModel(ctx.modelRegistry, value), level || policy.reviewer.thinkingLevel);
+    const reviewer = selectReviewer(reviewModel(ctx.modelRegistry, value), level || policy.reviewer.thinkingLevel, getSupportedThinkingLevels);
     return {...policy,reviewer};
   }
   if (key === 'effort' && value && !level) {
-    const reviewer = selectReviewer(reviewModel(ctx.modelRegistry, nameOf(policy.reviewer)), value);
+    const reviewer = selectReviewer(reviewModel(ctx.modelRegistry, nameOf(policy.reviewer)), value, getSupportedThinkingLevels);
     return {...policy,reviewer};
   }
   throw new Error('Use /pi-permissions, show, read-only, workspace-write, approval <' +
@@ -124,7 +73,7 @@ export function registerPermissions(pi, agentDir, current, apply) {
   const file = path.join(agentDir,'pi-codex-permissions.json');
   pi.on('session_start', (_event,ctx) => {
     const settings = readSettings(file);
-    apply(settings ?? {...defaults,mode:'read-only',approval:'never'},ctx.cwd);
+    apply(settings ?? {...defaults,mode:'read-only',approval:'never'},ctx.cwd,ctx);
     if (!settings) ctx.ui.notify('Cannot read permission settings. Using read-only, no expansion. Check /pi-permissions.', 'warning');
   });
   pi.registerCommand('pi-permissions', {
@@ -139,7 +88,7 @@ export function registerPermissions(pi, agentDir, current, apply) {
       if (!ctx.isIdle() || current() !== policy) throw new Error('The session changed. Reopen /pi-permissions.');
       const settings = validate(next);
       saveSettings(file,settings);
-      apply(settings,policy.cwd);
+      apply(settings,policy.cwd,ctx);
       ctx.ui.notify(describe(current()),'info');
     }
   });

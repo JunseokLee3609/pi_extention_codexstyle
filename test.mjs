@@ -75,15 +75,19 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
     input:async()=> 'typed', confirm:async()=>{dialogs++;return confirm;}
   }});
   const tools = session.getActiveToolNames();
-  assert.deepEqual([...tools].sort(), ['read','write','edit','bash','grep','find','ls','exec_command',
+  const optional = existsSync(path.join(process.env.HOME,'.local/share/viewer-pi/fff/0.12.1/fff-mcp')) ? ['fff_search'] : [];
+  assert.deepEqual([...tools].sort(), [...optional,'read','write','edit','bash','grep','find','ls','exec_command',
     'write_stdin','arxiv_search','openalex_search','ketch_search','ketch_docs','ketch_scrape',
-    'get_goal','create_goal','update_goal','request_user_input','pi_codemode','obs_recall','update_plan'].sort());
+    'get_goal','create_goal','update_goal','request_user_input','pi_codemode','obs_recall','update_plan','pi_tool_search','call_tool'].sort());
   const reviews = [];
+  const retryFlags = [];
   let verdict = 'allow';
   runtime.hasConfiguredAuth = () => true;
   assert.equal(runtime.getModel(model.provider, model.id)?.id, model.id);
   runtime.streamSimple = (selected,context,options) => {
-    reviews.push({id:selected.id, reasoning:options.reasoning, tool:JSON.parse(context.messages[0].content[0].text).tool});
+    const payload = JSON.parse(context.messages[0].content[0].text);
+    retryFlags.push(payload.userApprovedRetry === true);
+    reviews.push({id:selected.id, reasoning:options.reasoning, tool:payload.tool});
     const text = JSON.stringify({verdict, reason:'fixture decision'});
     return {result:async()=>({content:[{type:'text',text}], stopReason:'stop'})};
   };
@@ -125,16 +129,17 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   await tool('write',{path:'../new-file',content:'original'});
   await tool('edit',{path:'../new-file',oldText:'original',newText:'approved'});
   assert.match((await tool('read',{path:'../new-file'})).text,/approved/);
-  assert.deepEqual(reviews.map(r=>r.tool),['read','write','edit','read']);
+  assert.deepEqual(reviews.map(r=>r.tool),['write','edit']);
   verdict = 'block';
   await tool('read',{path:'../agent/private'},true);
-  assert.equal(reviews.length,4);
+  assert.equal(reviews.length,2);
   await tool('write',{path:'link/escape',content:'no'},true);
   await tool('edit',{path:'../neighbor',oldText:'fixture',newText:'no'},true);
-  await tool('read',{path:'../neighbor'},true);
-  assert.deepEqual(reviews.splice(0).slice(-3).map(r=>r.tool),['write','edit','read']);
+  assert.match((await tool('read',{path:'../neighbor'})).text,/external fixture/);
+  assert.deepEqual(reviews.splice(0).map(r=>r.tool),['write','edit','write','edit']);
   verdict = 'allow';
-  await tool('bash',{command:'git init -q && git add inside && git diff --cached --name-only'}).then(r=>assert.match(r.text,/inside/));
+  await tool('bash',{command:'git init -q'},true);
+  assert(!existsSync(path.join(cwd,'.git')));
   await tool('bash',{command:'echo forbidden > ../escape'},true);
   assert.equal(reviews.length,0);
   const request = {sandbox_permissions:'require_escalated',justification:'Test one reviewed operation.'};
@@ -144,6 +149,17 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   verdict = 'block';
   await tool('bash',{...request,command:'touch denied'},true);
   assert.equal(existsSync(path.join(cwd,'denied')),false);
+  assert.equal(dialogs,0);
+  confirm = true;
+  await command('approve','');
+  assert.equal(dialogs,1);
+  assert.equal(existsSync(path.join(cwd,'denied')),false);
+  await tool('bash',{...request,command:'touch denied'},true);
+  assert.deepEqual(retryFlags.slice(-2),[false,true]);
+  assert.equal(existsSync(path.join(cwd,'denied')),false);
+  assert.equal(dialogs,1);
+  confirm = false;
+  dialogs = 0;
   verdict = 'allow';
   const start = await tool('exec_command',{...request,cmd:'read line; echo "got $line"',yield_time_ms:80});
   const session_id = start.details.session_id;
@@ -225,37 +241,37 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   await assert.rejects(configure('effort off'), /Supported review effort/);
   await assert.rejects(configure('reviewer missing/model'));
   await assert.rejects(configure('approval full-access'));
-  await tool('read',{path:'../neighbor'},true);
-  assert.deepEqual(reviews.at(-1),{id:'gpt-6-astra',tool:'read',reasoning:'low'});
+  assert.match((await tool('read',{path:'../neighbor'})).text,/external fixture/);
+  assert.notEqual(reviews.at(-1).tool,'read');
   await tool('ketch_search',{query:'test'});
   assert.deepEqual(reviews.at(-1),{id:'gpt-6-astra',tool:'ketch_search',reasoning:'low'});
   const automaticCount = reviews.length;
   selections.push('Approval policy','On request · ask before expanding access');
   await configure('');
   assert(!session.getActiveToolNames().includes('ketch_search'));
-  await tool('read',{path:'../neighbor'},true);
+  assert.match((await tool('read',{path:'../neighbor'})).text,/external fixture/);
   await tool('write',{path:'../declined',content:'blocked'},true);
-  assert.equal(dialogs,2);
+  assert.equal(dialogs,1);
   assert(!existsSync(path.join(base,'declined')));
   await tool('read',{path:'inside'});
-  assert.equal(dialogs,2);
+  assert.equal(dialogs,1);
   confirm = true;
   await tool('write',{path:'../manual',content:'approved'});
   assert.equal(await readFile(path.join(base,'manual'),'utf8'),'approved');
   await tool('read',{path:'../agent/private'},true);
-  assert.equal(dialogs,3);
+  assert.equal(dialogs,2);
   confirm = false;
   await configure('approval untrusted');
   await tool('bash',{command:'pwd'});
-  assert.equal(dialogs,3);
+  assert.equal(dialogs,2);
   await tool('write',{path:'inside',content:'no'},true);
   await tool('bash',{command:'touch denied'},true);
   assert(!existsSync(path.join(cwd,'denied')));
-  assert.equal(dialogs,5);
+  assert.equal(dialogs,4);
   await configure('approval never');
-  await tool('read',{path:'../neighbor'},true);
+  assert.match((await tool('read',{path:'../neighbor'})).text,/external fixture/);
   await tool('bash',{...request,command:'touch denied'},true);
-  assert.equal(dialogs,5);
+  assert.equal(dialogs,4);
   assert.equal(reviews.length,automaticCount);
   await configure('approval auto-review');
   assert(session.getActiveToolNames().includes('ketch_search'));
@@ -288,9 +304,8 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
       assert.equal(await readFile(path.join(cwd,'inside'),'utf8'),'changed');
       const count = reviews.length;
       const read = await restarted._executeNestedToolCall('test','read',{path:'../neighbor'},{});
-      assert.equal(read.isError,blocked);
-      assert.equal(reviews.length,count + (blocked ? 0 : 1));
-      if (!blocked) assert.deepEqual(reviews.at(-1), {id:'gpt-6-astra',tool:'read',reasoning:'high'});
+      assert(!read.isError);
+      assert.equal(reviews.length,count);
     } finally {
       await next.session.dispose();
     }

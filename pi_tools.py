@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import pwd
 from pathlib import Path
 import shutil
 import signal
@@ -26,9 +27,33 @@ LIMIT = 2 * 1024 * 1024
 
 def private_roots(policy):
     # Trusted host configuration, never model arguments. Resolve aliases as well.
-    roots = [Path.home()/name for name in ('.codex', '.pi/agent', '.ssh', '.aws', '.gnupg', '.config/gh', '.local/share/pi-codex/agent')]
+    roots = [Path.home()/'.codex', Path.home()/'.pi/agent', Path.home()/'.ssh', Path.home()/'.codex-web-viewer-runtime',
+             Path.home()/'.local/share/viewer-spannercg',
+             Path('/tmp')/('codex-web-worker-' + str(os.getuid()))]
+    roots += [Path.home()/name for name in ('.aws', '.gnupg', '.config/gh', '.local/share/pi-codex/agent')]
     roots += [Path(value) for value in policy.get('privateRoots', []) if isinstance(value, str) and value.startswith('/')]
     return list(dict.fromkeys(path.resolve() for path in roots))
+
+
+def skill_directories(policy):
+    # These roots are provided by the extension, never accepted as tool input.
+    # Never expose neighbouring auth, histories, control files or symlink targets.
+    private = private_roots(policy)
+    homes = [Path.home()/'.codex', Path.home()/'.pi/agent']
+    homes.extend(Path(v) for v in policy.get('skillHomes', []) if isinstance(v, str) and v.startswith('/'))
+    result = []
+    for home in dict.fromkeys(directory.resolve() for directory in homes):
+        if home not in private or any(home.is_relative_to(parent) for parent in private if home != parent):
+            continue
+        skills = home/'skills'
+        try:
+            info = skills.lstat()
+        except OSError:
+            continue
+        if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+                and not any(parent.is_relative_to(skills) for parent in private)):
+            result.append(skills)
+    return result
 
 
 def protected_sources():
@@ -42,21 +67,37 @@ def policy_denial(policy, reason, remedy):
         '\nPermission mode: ' + policy['mode'] + '\nNext step: ' + remedy)
 
 
+# Keep the same roots read-only for file tools, fused writes and both shells.
+def protected_workspace_paths(policy):
+    root = Path(policy['cwd']).resolve()
+    return tuple(root / name for name in ('.git', '.agents', '.codex', '.aws'))
+
+
+def workspace_writable(path, policy):
+    root = Path(policy['cwd']).resolve()
+    if not path.is_relative_to(root):
+        return False
+    # macOS filenames may be case-insensitive.
+    first = path.relative_to(root).parts[:1]
+    return not first or first[0].casefold() not in {p.name for p in protected_workspace_paths(policy)}
+
+
 def permitted(path, policy, write=False, *, reviewed_path=None):
     if not isinstance(path, str) or not path or len(path) > 4096 or '\0' in path:
         raise ValueError('Invalid local file path')
-    target = Path(os.path.abspath(os.path.expanduser(os.path.join(policy['cwd'], path))))
+    target = Path(os.path.abspath(os.path.join(policy['cwd'], os.path.expanduser(path))))
     resolved = target.resolve()
     if any(resolved.is_relative_to(root) for root in private_roots(policy)):
-        raise PermissionError('Agent credentials, conversations and control paths are private; models cannot access them')
+        if write or not any(resolved.is_relative_to(root) for root in skill_directories(policy)):
+            raise PermissionError('Agent credentials, conversations and control paths are private; models cannot access them')
     if write:
         if resolved in protected_sources():
             raise PermissionError('Models cannot modify their running tool isolation implementation')
         if policy['mode'] == 'read-only':
             raise policy_denial(policy, 'Read-only permissions prohibit file changes',
                 'Select a workspace-write mode for the next message if editing is intended.')
-        if (resolved != reviewed_path
-                and not resolved.is_relative_to(Path(policy['cwd']).resolve())):
+        if (policy['mode'] != 'danger-full-access' and resolved != reviewed_path
+                and not workspace_writable(resolved, policy)):
             raise policy_denial(policy, 'File changes are restricted to the selected workspace (symlink targets are resolved)',
                 'Write inside the selected workspace, or start a conversation in the intended target folder. Existing turns keep their policy.')
     return resolved
@@ -146,15 +187,14 @@ def image_info(data):
 
 
 def file_scope(policy, operation, filename):
-    """Return metadata only. Never read the external file before a decision."""
-    if (operation not in ('read', 'write', 'edit') or policy.get('approval') not in ('auto-review', 'on-request', 'untrusted')
-            or policy.get('mode') not in ('workspace-write', 'workspace-network', 'read-only')):
+    """Return metadata only for a mutation outside the writable area."""
+    if (operation not in ('write', 'edit') or policy.get('approval') not in ('auto-review', 'on-request', 'untrusted')
+            or policy.get('mode') not in ('workspace-write', 'workspace-network')):
         raise PermissionError('File review is unavailable for this policy')
     path = permitted(filename, policy)
-    if path.is_relative_to(Path(policy['cwd']).resolve()):
-        raise PermissionError('File scope changed before review')
-    if operation != 'read':
-        permitted(filename, policy, write=True, reviewed_path=path)
+    permitted(filename, policy, write=True, reviewed_path=path)
+    if workspace_writable(path, policy):
+        return dict(inWorkspace=True)
     try:
         identity = file_identity(path.lstat())
     except FileNotFoundError:
@@ -179,13 +219,14 @@ def check_opened_file(grant, info):
         raise PermissionError('The reviewed file changed before it was opened')
 
 
-def read_range(path, args, grant=None):
+def read_range(path, args, *, external=False):
     offset, limit = args.get('offset', 1), args.get('limit', 2000)
     if type(offset) is not int or type(limit) is not int or offset < 1 or not 1 <= limit <= 10000:
         raise ValueError('Invalid read range')
     with os.fdopen(open_file(path, os.O_RDONLY), 'rb') as stream:
         info=os.fstat(stream.fileno())
-        check_opened_file(grant, info)
+        if external and info.st_nlink != 1:
+            raise PermissionError('An external target must be a regular, unshared file')
         if not stat.S_ISREG(info.st_mode):
             raise ValueError('Only regular files are supported')
         header=stream.read(32);stream.seek(0)
@@ -227,24 +268,73 @@ def read_range(path, args, grant=None):
         return dict(text=text,details=details)
 
 
+def command_scope(policy, requested):
+    """Resolve explicit additional write targets without granting their parents."""
+    if policy.get('mode') not in ('workspace-write', 'workspace-network'):
+        raise PermissionError('This policy cannot expand writable paths')
+    if not isinstance(requested, list) or not 1 <= len(requested) <= 8:
+        raise ValueError('Provide one to eight write paths')
+    workspace = Path(policy['cwd']).resolve()
+    result = []
+    for name in requested:
+        path = permitted(name, policy)
+        permitted(name, policy, write=True, reviewed_path=path)
+        if path == Path.home().resolve() or path == Path('/') or workspace.is_relative_to(path):
+            raise PermissionError('Request only a specific target outside the workspace')
+        if any(part.casefold() in ('.git', '.agents', '.codex', '.aws') for part in path.parts):
+            raise PermissionError('Use a reviewed file edit for protected metadata')
+        if any(root.is_relative_to(path) for root in private_roots(policy)):
+            raise PermissionError('A write grant cannot contain private directories')
+        parent = path.parent.stat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if sys.platform != 'darwin':
+                raise PermissionError('Use the write tool to create an external file on this platform')
+            identity = None
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PermissionError('Only a specific regular file can be requested')
+            identity = file_identity(info)
+        result.append(dict(path=str(path), parent=[str(parent.st_dev), str(parent.st_ino)], identity=identity))
+    return result
+
+
+def command_targets(policy):
+    targets = policy.get('reviewedTargets', [])
+    if targets and targets != command_scope(policy, [entry['path'] for entry in targets]):
+        raise PermissionError('The requested write target changed after approval')
+    return targets
+
+
 def sandbox(command, policy, temporary):
     if re.match(r'^\s*(?:/usr/bin/)?ssh(?:\s|$)', command):
-        raise PermissionError('The terminal sandbox does not provide host SSH access.')
+        raise PermissionError('SSH needs the member account’s configuration. Request standalone ssh with sandbox_permissions=require_escalated and a justification. Existing host keys are required; trust is never added automatically.')
     mode = policy['mode']
     # Seatbelt matches canonical paths: /tmp is a symlink on macOS. A literal
     # /tmp grant leaves Node/mktemp unable to use the per-command scratch root.
     roots = [] if mode == 'read-only' else [str(Path(policy['cwd']).resolve()), str(Path(temporary).resolve())]
-    network = mode == 'workspace-network'
+    full = mode == 'danger-full-access'
+    network = mode in ('workspace-network', 'danger-full-access') or policy.get('networkAccess') is True
+    targets = command_targets(policy)
     private = private_roots(policy)
+    readonly = protected_workspace_paths(policy) if roots and not full else ()
     if sys.platform == 'darwin' and Path('/usr/bin/sandbox-exec').exists():
         forms = ['(version 1)', '(allow default)']
-        forms += ['(deny file-write*)']
+        if not full: forms += ['(deny file-write*)']
         # Shell redirection and Git need the sink device even in read-only mode.
         # Permit data writes only, not device creation or arbitrary /dev writes.
         forms += ['(allow file-write-data (literal "/dev/null"))']
         if roots:
             forms += ['(allow file-write* ' + ' '.join('(subpath ' + json.dumps(root,ensure_ascii=False) + ')' for root in roots) + ')']
+        for target in targets:
+            forms.append('(allow file-write* (literal ' + json.dumps(target['path'], ensure_ascii=False) + '))')
+        if readonly:
+            forms.append('(deny file-write* ' + ' '.join(
+                '(subpath ' + json.dumps(str(item), ensure_ascii=False) + ')' for item in readonly) + ')')
         forms += ['(deny file-read* file-write* ' + ' '.join('(subpath '+json.dumps(str(root),ensure_ascii=False)+')' for root in private) + ')']
+        for directory in skill_directories(policy):
+            forms.append('(allow file-read* (subpath ' + json.dumps(str(directory),ensure_ascii=False) + '))')
         forms += ['(deny file-write* ' + ' '.join('(literal '+json.dumps(str(source),ensure_ascii=False)+')' for source in protected_sources()) + ')']
         # Socket clients, GUI automation and process inspection must not become
         # alternate transports for commands to an existing user's agent.
@@ -260,18 +350,24 @@ def sandbox(command, policy, temporary):
         return ['/usr/bin/sandbox-exec', '-p', '\n'.join(forms), '/bin/bash', '-c', command]
     bubblewrap = shutil.which('bwrap')
     if sys.platform.startswith('linux') and bubblewrap:
-        args = [bubblewrap, '--die-with-parent', '--unshare-all', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc']
+        args = [bubblewrap, '--die-with-parent', '--unshare-all', '--bind' if full else '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc']
         if network:
             args += ['--share-net']
         # Hide common host control sockets, then restore selected work roots.
         args += ['--tmpfs', '/tmp', '--tmpfs', '/run']
-        for root in roots:
+        for root in [*roots, *(entry['path'] for entry in targets)]:
             args += ['--bind', root, root]
         args += ['--bind', temporary, temporary]
-        for source in protected_sources():
-            if source.exists(): args += ['--ro-bind', str(source), str(source)]
+        for source in (*readonly, *protected_sources()):
+            if source.exists() and not source.is_symlink(): args += ['--ro-bind', str(source), str(source)]
+        skills = skill_directories(policy)
         for root in private:
-            if root.is_dir(): args += ['--tmpfs', str(root), '--remount-ro', str(root)]
+            if not root.is_dir():
+                continue
+            args += ['--tmpfs', str(root)]
+            if root/'skills' in skills:
+                args += ['--ro-bind', str(root/'skills'), str(root/'skills')]
+            args += ['--remount-ro', str(root)]
         return [*args, '--chdir', policy['cwd'], '/bin/bash', '-c', command]
     if sys.platform.startswith('linux') and shutil.which('unshare') and shutil.which('mount'):
         args = [shutil.which('unshare'), '--user', '--map-root-user', '--mount', '--pid', '--fork', '--kill-child']
@@ -303,17 +399,36 @@ def linux_sandbox(policy, temporary, argv):
     # mount_setattr is syscall 442 on the supported Linux worker architectures.
     if os.uname().machine not in ('x86_64','aarch64','riscv64'):
         raise PermissionError('Install bwrap for this Linux architecture')
-    if libc.syscall(442, -100, b'/', 0x8000, ctypes.byref(attributes), ctypes.sizeof(attributes)):
+    if policy['mode'] != 'danger-full-access' and libc.syscall(442, -100, b'/', 0x8000, ctypes.byref(attributes), ctypes.sizeof(attributes)):
         raise PermissionError('Recursive read-only mounts require Linux 5.12+ or bwrap: ' + os.strerror(ctypes.get_errno()))
-    for root in roots:
+    for root in [*roots, *(entry['path'] for entry in command_targets(policy))]:
         mount('--bind', str(root), str(root))
         mount('-o', 'remount,bind,rw', str(root))
-    for source in protected_sources():
-        if source.exists():
+    readonly = protected_workspace_paths(policy) if roots and policy['mode'] != 'danger-full-access' else ()
+    for source in (*readonly, *protected_sources()):
+        if source.exists() and not source.is_symlink():
             mount('--bind', str(source), str(source))
             mount('-o', 'remount,bind,ro', str(source))
+    skills = skill_directories(policy)
     for root in private_roots(policy):
-        if root.is_dir(): mount('-t', 'tmpfs', '-o', 'ro,nosuid,nodev,noexec,size=4096', 'tmpfs', str(root))
+        if not root.is_dir():
+            continue
+        if root/'skills' not in skills:
+            mount('-t', 'tmpfs', '-o', 'ro,nosuid,nodev,noexec,size=4096', 'tmpfs', str(root))
+            continue
+        # Preserve only this directory handle across the mask. The mount has no
+        # access to the parent, and the handle is closed before the command.
+        fd = os.open(root/'skills', os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            mount('-t', 'tmpfs', '-o', 'nosuid,nodev,noexec,size=4096', 'tmpfs', str(root))
+            (root/'skills').mkdir(mode=0o500)
+            subprocess.run([shutil.which('mount'), '--no-canonicalize', '--bind',
+                            f'/proc/self/fd/{fd}', str(root/'skills')], pass_fds=(fd,),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+            mount('-o', 'remount,bind,ro,nosuid,nodev,noexec', str(root/'skills'))
+            mount('-o', 'remount,ro,nosuid,nodev,noexec', str(root))
+        finally:
+            os.close(fd)
     mount('-t', 'proc', '-o', 'ro,nosuid,nodev,noexec', 'proc', '/proc')
     # Empty bounding/permitted/effective sets prevent commands from undoing RO
     # mounts. no_new_privs prevents file capabilities/SUID from restoring them.
@@ -356,8 +471,80 @@ def agent_control_command(command):
     return False
 
 
-def command_environment(temporary):
+def ssh_argv(command, policy):
+    """One approved system SSH invocation, as the member, outside namespaces.
+
+    No local shell, credential export, trust writes, forwarding, multiplexing,
+    or interactive SSH escape commands. Only the approval bridge sets sshAccess.
+    """
+    if policy.get('sshAccess') is not True:
+        return None
+    denied = ('Approved SSH access requires standalone ssh [-T] [-p port] [-l user] host [remote command]. '
+              'Local shell composition, custom configs, forwarding and trust overrides are not permitted.')
+    if policy.get('mode') not in ('workspace-write', 'workspace-network', 'danger-full-access') or not 0 < os.getuid() == os.geteuid():
+        raise PermissionError('SSH requires the signed-in member account and exact-call approval.')
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|<>()')
+        lexer.whitespace_split = True; lexer.commenters = ''
+        words = list(lexer)
+    except ValueError:
+        raise PermissionError(denied) from None
+    if not words or words.pop(0) not in ('ssh','/usr/bin/ssh'):
+        raise PermissionError(denied)
+    if any(word and all(c in ';&|<>()' for c in word) for word in words):
+        raise PermissionError(denied)
+    options = []
+    while words and words[0].startswith('-'):
+        flag = words.pop(0)
+        if flag == '--': break
+        if flag == '-T': continue
+        # Keep established, non-interactive clients compatible. These switches
+        # only restate restrictions already enforced by the system client.
+        if flag == '-o' and words and words[0] in ('BatchMode=yes', 'StrictHostKeyChecking=yes'):
+            words.pop(0)
+            continue
+        if flag not in ('-p','-l') or not words:
+            raise PermissionError(denied)
+        value = words.pop(0)
+        if flag == '-p':
+            valid = re.fullmatch(r'[0-9]{1,5}', value) and 0 < int(value) <= 65535
+        else:
+            valid = re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', value)
+        if not valid: raise PermissionError(denied)
+        options += [flag,value]
+    if not words or not re.fullmatch(r'(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_\[][A-Za-z0-9_.:\[\]-]*', words[0]):
+        raise PermissionError(denied)
+    record = pwd.getpwuid(os.getuid())
+    home = Path(record.pw_dir)
+    if not home.is_absolute() or record.pw_uid != os.getuid():
+        raise PermissionError('SSH member identity is unavailable.')
+    argv = ['/usr/bin/ssh','-T']
+    for setting in ('BatchMode=yes','StrictHostKeyChecking=yes','UpdateHostKeys=no',
+                    'CheckHostIP=no','VerifyHostKeyDNS=no',
+                    'ForwardAgent=no','ClearAllForwardings=yes','ControlMaster=no','ControlPath=none',
+                    'PermitLocalCommand=no','EscapeChar=none','RemoteCommand=none',
+                    'RequestTTY=no','SessionType=default','ForkAfterAuthentication=no','AddKeysToAgent=no',
+                    'ConnectTimeout=15','ConnectionAttempts=1'):
+        argv += ['-o',setting]
+    config = home/'.ssh/config'
+    if config.exists(): argv += ['-F',str(config)]
+    return [*argv,*options,'--',*words]
+
+
+def command_environment(temporary, ssh=False):
     env = {key:value for key,value in os.environ.items() if key in ('PATH','HOME','USER','LANG','LC_ALL')}
+    if ssh:
+        record = pwd.getpwuid(os.getuid())
+        env.update(HOME=record.pw_dir,USER=record.pw_name,LOGNAME=record.pw_name,
+                   PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin')
+        # The trusted helper alone receives the inherited endpoint. Ordinary
+        # shell tools never receive it; reject non-socket/foreign/stale endpoints.
+        endpoint = os.environ.get('SSH_AUTH_SOCK','')
+        try:
+            info = os.stat(endpoint)
+            if os.path.isabs(endpoint) and stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
+                env['SSH_AUTH_SOCK'] = endpoint
+        except (OSError, ValueError): pass
     env.update(TMPDIR=temporary,PAGER='cat',GIT_PAGER='cat',TERM='dumb',NO_COLOR='1')
     return env
 
@@ -371,9 +558,10 @@ def bash(args, policy, update=None):
     timeout = args.get('timeout')
     if timeout is not None and (type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0):
         raise ValueError('Invalid command timeout')
-    with tempfile.TemporaryDirectory(prefix='pi-tool-') as temporary:
-        argv = sandbox(command, policy, temporary)
-        env = command_environment(temporary)
+    ssh_args = ssh_argv(command, policy)
+    with tempfile.TemporaryDirectory(prefix='pi-web-tool-') as temporary:
+        argv = ssh_args or sandbox(command, policy, temporary)
+        env = command_environment(temporary, ssh=ssh_args is not None)
         process = subprocess.Popen(argv, cwd=policy['cwd'], env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         def kill():
@@ -409,6 +597,76 @@ def bash(args, policy, update=None):
         return dict(text=text,details=dict(exitCode=0,outputBytes=length,truncated=length>128000))
 
 
+# Official fff-mcp 0.12.1 release assets. No project-supplied extension,
+# configuration, watcher, persistent index or model-controlled command line.
+FFF_DIGESTS = {
+    ('darwin', 'arm64'): 'a4516eed7c82bcfef6e72b59f63d67d09e2c8e07d010d06897962a709b76ed7a',
+    ('linux', 'x86_64'): '2ef46d026f1235191fd9ffddbac1394f7689e4bc35a24c99cb79da500e375b98',
+}
+
+
+def fff_search(args, policy):
+    query = args.get('query')
+    limit = args.get('limit', 20)
+    kind = args.get('kind', 'files')
+    if (set(args) - {'kind', 'query', 'limit'} or kind not in ('files', 'text') or
+            type(limit) is not int or not 1 <= limit <= 50 or
+            not isinstance(query, str) or not query.strip() or len(query) > 300 or
+            not query.isprintable()):
+        raise ValueError('Use a short printable search query, files or text, and a limit of 1–50.')
+    root = permitted('.', policy)
+    if (len(root.parts) < 3 or Path.home().resolve().is_relative_to(root) or
+            any(private.is_relative_to(root) for private in private_roots(policy))):
+        raise PermissionError('Select a project directory for FFF search.')
+    binary = Path.home()/'.local/share/viewer-pi/fff/0.12.1/fff-mcp'
+    expected = FFF_DIGESTS.get((sys.platform, os.uname().machine))
+    info = binary.lstat()
+    if (not expected or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o022 or info.st_size > 20 * 1024**2
+            or hashlib.sha256(binary.read_bytes()).hexdigest() != expected):
+        raise PermissionError('Unverified FFF executable. Use find or grep.')
+    argv = [str(binary), '--no-watch', '--no-update-check', '--no-warmup',
+            '--no-content-indexing', '--max-cached-files', '0', '--idle-timeout-secs', '15', str(root)]
+    empty = str(binary.parent/'empty')
+    command = sandbox('exec ' + shlex.join(argv), dict(policy, mode='read-only'), empty)
+    packets = [
+        dict(id=1, method='initialize', params=dict(protocolVersion='2025-06-18',
+             capabilities={}, clientInfo=dict(name='viewer', version='1'))),
+        dict(method='notifications/initialized'),
+        dict(id=2, method='tools/call', params=dict(name='find_files' if kind == 'files' else 'grep',
+             arguments=dict(query=query, maxResults=limit))),
+    ]
+    request = ''.join(json.dumps(dict(jsonrpc='2.0', **item)) + '\n' for item in packets)
+    env = dict(HOME=empty, PATH='/usr/bin:/bin', RAYON_NUM_THREADS='2', TOKIO_WORKER_THREADS='2')
+    with subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as process:
+        def stop(*_):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        previous = signal.signal(signal.SIGTERM, stop)
+        try:
+            output, _ = process.communicate(request.encode(), timeout=12)
+        finally:
+            if process.poll() is None:
+                stop()
+            signal.signal(signal.SIGTERM, previous)
+    if process.returncode or len(output) > 512 * 1024:
+        raise RuntimeError('FFF could not complete a bounded search. Use find or grep.')
+    for line in output.splitlines():
+        packet = json.loads(line)
+        if packet.get('id') != 2:
+            continue
+        result = packet.get('result', {})
+        if result.get('isError') or 'content' not in result:
+            break
+        text = '\n'.join(p['text'] for p in result['content'] if p.get('type') == 'text')
+        return dict(text=text[:32000], details=dict(kind=kind, truncated=len(text) > 32000))
+    raise RuntimeError('FFF did not return a search result. Use find or grep.')
+
+
 def search(tool, args, policy, update=None):
     target=permitted(args.get('path') or '.',policy)
     limit=args.get('limit',100)
@@ -421,7 +679,7 @@ def search(tool, args, policy, update=None):
                 if len(entries)>limit:break
         return dict(text='\n'.join(sorted(entries[:limit])),details=dict(path=str(target),truncated=len(entries)>limit))
     binary=shutil.which('rg')
-    # Some installations keep Pi's ripgrep inside the protected agent directory.
+    # Some SSH hosts keep Pi's ripgrep inside the protected agent directory.
     # Keep that directory masked and use fixed OS tools in the same sandbox.
     if binary and any(Path(binary).resolve().is_relative_to(root) for root in private_roots(policy)):
         binary = None
@@ -466,7 +724,7 @@ def search(tool, args, policy, update=None):
 
 def run(request, update=None):
     policy, args, tool = request['policy'], request['args'], request['tool']
-    if policy.get('mode') not in ('read-only','workspace-write','workspace-network'):
+    if policy.get('mode') not in ('read-only','workspace-write','workspace-network','danger-full-access'):
         raise ValueError('Invalid permission mode')
     if not isinstance(policy.get('cwd'), str) or not policy['cwd'].startswith('/'):
         raise ValueError('Invalid workspace')
@@ -480,7 +738,11 @@ def run(request, update=None):
         if agent_control_command(command):raise PermissionError('Models cannot control another agent or terminal')
     if tool == 'bash':
         return bash(args, policy, update)
+    if tool == 'fff_search':
+        return fff_search(args, policy)
     if tool in ('grep','find','ls'):return search(tool,args,policy,update)
+    if tool == 'command_scope':
+        return dict(details=dict(targets=command_scope(policy, args.get('write'))))
     if tool == 'file_scope':
         return dict(details=file_scope(policy, args.get('operation'), args.get('path')))
     grant = policy.get('reviewedFile')
@@ -493,9 +755,20 @@ def run(request, update=None):
     if reviewed_path is not None and path != reviewed_path:
         raise PermissionError('The reviewed path changed')
     if tool == 'read':
-        if grant is None and not path.is_relative_to(Path(policy['cwd']).resolve()):
-            raise PermissionError('Reading another workspace requires a one-time review')
-        return read_range(path, args, grant)
+        # A normal read uses the same private-root checks as ls/find/grep.
+        return read_range(path, args, external=not path.is_relative_to(Path(policy['cwd']).resolve()))
+    if tool == 'save_image':
+        encoded = args.get('data')
+        if not isinstance(encoded, str) or len(encoded) > (LIMIT+2)//3*4:
+            raise ValueError('Image exceeds 2 MiB')
+        data = base64.b64decode(encoded, validate=True)
+        info = image_info(data)
+        if not info or not 0 < info[1] <= 16384 or not 0 < info[2] <= 16384 or info[1]*info[2] > 16000000:
+            raise ValueError('Invalid or oversized image')
+        # Never overwrite an existing image or follow a last-component symlink.
+        with os.fdopen(open_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_parents=True), 'wb') as stream:
+            stream.write(data)
+        return dict(text='Saved image to '+str(path), details=dict(path=str(path), width=info[1], height=info[2]))
     if tool not in ('write','edit'):
         raise ValueError('Unsupported tool')
     # Serialize read/modify/write in this account using a stable inode lock.
@@ -556,15 +829,16 @@ def command_session():
     if len(raw) >= 100000: raise ValueError('Command request too large')
     request = json.loads(raw)
     policy, args = request['policy'], request['args']
-    if policy.get('mode') not in ('read-only','workspace-write','workspace-network') or not isinstance(policy.get('cwd'), str) or not policy['cwd'].startswith('/'):
+    if policy.get('mode') not in ('read-only','workspace-write','workspace-network','danger-full-access') or not isinstance(policy.get('cwd'), str) or not policy['cwd'].startswith('/'):
         raise ValueError('Invalid command policy')
     command = args.get('cmd')
     if not isinstance(command, str) or not command.strip() or len(command)>16000: raise ValueError('Invalid command')
     if agent_control_command(command): raise PermissionError('Models cannot control another agent or terminal')
     def emit(value): print(json.dumps(value), flush=True)
     with tempfile.TemporaryDirectory(prefix='pi-command-') as temporary:
-        argv = sandbox(command, policy, temporary)
-        env = command_environment(temporary)
+        ssh_args = ssh_argv(command, policy)
+        argv = ssh_args or sandbox(command, policy, temporary)
+        env = command_environment(temporary, ssh=ssh_args is not None)
         env['TERM'] = 'xterm-256color' if args.get('tty') else 'dumb'
         master,slave=pty.openpty() if args.get('tty') else (None,None)
         process=subprocess.Popen(argv,cwd=policy['cwd'],env=env,stdin=slave if slave is not None else subprocess.PIPE,

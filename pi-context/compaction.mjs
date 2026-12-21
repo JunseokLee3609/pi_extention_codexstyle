@@ -21,8 +21,18 @@ const defaultInstructions = 'Follow the developer instructions.';
 
 function prefixRequest(payload, model, turn = '') {
   if (!compatible(model) || !/^gpt-6\.(?:[2-9]|\d{2,})-/.test(model.id) ||
-      payload?.model !== model.id || payload.previous_response_id || !Array.isArray(payload.input) ||
-      typeof payload.instructions !== 'string' || !payload.instructions.trim()) return payload;
+      payload?.model !== model.id || payload.previous_response_id || !Array.isArray(payload.input)) return payload;
+
+  // Pi 1.10 already puts the system text first. Move only the exact suffix
+  // supplied by the viewer, preserving the SDK's message shape and metadata.
+  const head = payload.input[0];
+  if (payload.instructions == null && head?.role === 'developer' && typeof head.content === 'string') {
+    if (!turn || !head.content.endsWith('\n\n' + turn)) return payload;
+    const content = head.content.slice(0, -turn.length - 2);
+    if (!content.trim()) return payload;
+    return {...payload, instructions:turn, input:[{...head, content}, ...payload.input.slice(1)]};
+  }
+  if (typeof payload.instructions !== 'string' || !payload.instructions.trim()) return payload;
   if (payload.input[0]?.role === 'developer' &&
       (payload.instructions === defaultInstructions || payload.instructions === turn)) return payload;
   // Only split a suffix the viewer itself supplied. Never parse markers from
@@ -351,7 +361,11 @@ export function registerViewerCompaction(pi, sdk) {
     const ready = withCheckpoint(payload, current);
     const request = prefixRequest(ready, model, sdk.getTurnInstructions?.());
     // Only the fixed settings and short archive references carry forward.
-    const fixed = request !== ready ? request.input[0].content[0].text : undefined;
+    const head = request.input?.[0];
+    const fixed = head?.role === 'developer' && typeof head.content === 'string' &&
+        (request !== ready || ready.instructions == null)
+      ? head.content
+      : request !== ready ? head.content[0].text : undefined;
     cache = session && payload.prompt_cache_key === session
       ? {session, model:model.id, base, fixed,
           references:sdk.canRecall ? packedOutputs(request.input) : undefined,
