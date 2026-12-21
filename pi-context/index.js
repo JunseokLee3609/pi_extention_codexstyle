@@ -1,3 +1,4 @@
+import {registerPermissions} from './permissions.mjs';
 import {runtimeRoot} from '../vendor/sol-pi/src/sol-pi/runtime-paths.ts';
 import {registerObservationPack} from '../vendor/sol-pi/src/sol-pi/extensions/observation-pack/index.ts';
 import {registerEvidencePreservingReducer} from '../vendor/sol-pi/src/sol-pi/extensions/evidence-preserving-reducer/index.ts';
@@ -106,6 +107,27 @@ function registerGoals(pi) {
   return goals;
 }
 
+// The CLI reserves 'codemode' for its built-in, which also exposes models.*.
+// Use Pi's executor with the restricted options and a distinct registration.
+// Keep Pi's original label and move its generated tool description with it.
+function registerSandboxedCodemode(pi) {
+  const name = 'pi_codemode';
+  const factory = createCodemodeExtension({models:false, mode:'on', inlineBudget:450});
+  factory({
+    ...pi,
+    registerTool(tool) {
+      pi.registerTool({
+        ...tool, name,
+        prepareLoadout(loadout) {
+          const result = tool.prepareLoadout(loadout);
+          const {codemode, ...other} = result.descriptions;
+          return {...result, descriptions:{...other, [name]:codemode}};
+        }
+      });
+    }
+  });
+}
+
 export default function piContext(pi) {
   // Viewer sessions own their tools, branch projection, and approval transport.
   if (process.env.WWW_PI_POLICY_KEY) return;
@@ -113,8 +135,7 @@ export default function piContext(pi) {
   const runtime = terminalRuntime(agentDir);
   const privateRoots = [agentDir, process.env.CODEX_HOME, root].filter(Boolean);
   let policy = {
-    scope:'terminal', cwd:realpathSync(process.cwd()), mode:'workspace-write', approval:'auto-review',
-    reviewer:{provider:'openai-codex', modelId:'gpt-6-luna', thinkingLevel:'medium'},
+    scope:'terminal', cwd:realpathSync(process.cwd()), mode:'read-only', approval:'never',
     runtime, privateRoots
   };
   const getPolicy = () => policy;
@@ -142,7 +163,7 @@ export default function piContext(pi) {
   const search = registerSearchTools(pi, getPolicy, permissions);
   const goals = registerGoals(pi);
   registerQuestions(pi);
-  createCodemodeExtension({models:false, mode:'on', inlineBudget:450})(pi);
+  registerSandboxedCodemode(pi);
   let instructions = '';
   function canRecall(ctx, id) {
     if (!/^obs_[a-f0-9]{24}$/.test(id)) return false;
@@ -180,30 +201,16 @@ export default function piContext(pi) {
     search.reset();
     instructions = '';
   }
-  pi.on('session_start', (_event, ctx) => {
+  registerPermissions(pi, agentDir, getPolicy, (settings, cwd) => {
     reset();
-    policy = {...policy, cwd:realpathSync(ctx.cwd)};
+    policy = {...policy, ...settings, cwd:realpathSync(cwd)};
+    shells.reconcile();
     activate();
   });
   pi.on('session_shutdown', reset);
   pi.on('agent_end', () => {
     permissions.clear();
     search.clear();
-  });
-  pi.registerCommand('pi-permissions', {
-    description:'Show permissions or choose read-only | workspace-write',
-    async handler(args, ctx) {
-      const mode = args.trim();
-      if (mode && mode !== policy.mode) {
-        if (!['read-only', 'workspace-write'].includes(mode)) throw new Error('Use read-only or workspace-write.');
-        if (!ctx.isIdle()) throw new Error('Wait for the current turn to finish.');
-        reset();
-        policy = {...policy, mode};
-        shells.reconcile();
-        activate();
-      }
-      ctx.ui.notify([policy.cwd, policy.mode, 'Auto-review · GPT-6 Luna'].join(' · '), 'info');
-    }
   });
   pi.on('tool_call', (event, ctx) => {
     const tool = pi.getAllTools().find(item => item.name === event.toolName);

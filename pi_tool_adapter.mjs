@@ -50,6 +50,20 @@ export const commandPermissionProperties={
   sandbox_permissions:{type:'string',enum:['use_default','require_escalated'],description:'Use the selected permissions, or request network access for this command only. Private agent paths and foreign-session controls stay blocked.'},
   justification:{type:'string',minLength:1,maxLength:2000,description:'Explain why this command needs expanded permissions; shown before approval.'}
 };
+function trustedCommand(command) {
+  // Deliberately small, syntax-free allowlist. Quoting/operators/substitution,
+  // option-based execution (find -exec, git -c, pagers, etc.) need review in
+  // Untrusted mode; On request does not use this heuristic.
+  if (typeof command !== 'string' || !command.trim() || /[^a-zA-Z0-9_./ :@=,+%-]/.test(command)) return false;
+  const [name, ...args] = command.trim().split(/\s+/);
+  if (name === 'pwd' || name === 'whoami') return args.length === 0;
+  if (name === 'git') {
+    if (args.length === 1 && ['status','rev-parse'].includes(args[0])) return true;
+    return command.trim() === 'git diff --no-ext-diff --no-textconv';
+  }
+  return ['ls','cat','head','tail','wc'].includes(name) &&
+    args.every(arg => !arg.startsWith('--') || ['--','--help','--version'].includes(arg));
+}
 const directFiles = new Set(['read', 'write', 'edit']);
 
 // Local calls need no extra helper process or AI round trip. The Python
@@ -132,8 +146,6 @@ export function createCommandPermissions(getPolicy,review){
           return {block:true,reason:prefix+verdict.reason+' It was not approved; nothing was executed.'+skip};
         }
         if (status === 'allow' && (!service || publicQuery)) return {evidence};
-        // Account-backed search and external MCP keep their explicit consent
-        // even when the AI allows the request. Ask and consent share one dialog.
         if (status === 'ask') {
           fallback = 'Automatic review requested human approval; it was declined or cancelled. ';
           title = 'Automatic review requests your approval. '+verdict.reason+'\n'+reason;
@@ -187,11 +199,21 @@ export function createCommandPermissions(getPolicy,review){
     if (current.scope === 'terminal' && escalation &&
         (current.mode !== 'workspace-write' || /^(?:\/(?:usr\/)?bin\/)?(?:ssh|launchctl)(?:\s|$)/.test(command.trim())))
       return {block:true,reason:'Only per-command network access is available in a writable terminal workspace.'};
-    if (directFiles.has(name) && current.approval === 'auto-review') {
+    const untrusted = current.approval === 'untrusted';
+    if (directFiles.has(name)) {
       if (escalation) return {block:true, reason:'File tools cannot request command permissions.'};
       if (name !== 'read' && current.mode === 'read-only')
         return {block:true, reason:'Read-only permissions prohibit file changes.'};
-      if (!mayLeaveWorkspace(current.cwd, input.path)) return;
+      if (!mayLeaveWorkspace(current.cwd, input.path)) {
+        if (!untrusted || name === 'read') return;
+        const decision = await decide(event, ctx, {
+          reason:'Allow this workspace ' + name + '?',
+          details:[current.cwd, input.path, input.then_run?.command, JSON.stringify(input).slice(0,4000)].filter(Boolean).join('\n'),
+          policy:current
+        }, () => getPolicy() === current);
+        return decision.block ? decision : undefined;
+      }
+      if (current.approval === 'never') return {block:true, reason:'External file access is disabled.'};
       if (input.then_run) return {block:true, reason:'Request the external file and the command separately.'};
       if (!event.toolCallId) return {block:true, reason:'File review requires a tool-call ID.'};
       const before = revision;
@@ -219,12 +241,14 @@ export function createCommandPermissions(getPolicy,review){
       grants.set(id, {file, fingerprint:key, unchanged, signal:ctx.signal, expires:Date.now()+120000});
       return;
     }
-    if (!escalation && !escalatedInput) return;
+    const sendsInput = name === 'write_stdin' && input.chars && !input.terminate;
+    const strict = untrusted && (sendsInput || (command !== null && !trustedCommand(command)));
+    if (!escalation && !escalatedInput && !strict) return;
     const before=revision,key=fingerprint(name,input,current);
     const reason=escalation?'Allow expanded permissions for this command?':escalatedInput?'Allow input to this expanded-permission command?':'Allow this tool call?';
     const operation=command ?? (name==='write_stdin'?name+'\nSession: '+String(input.session_id || '')+'\nInput: '+String(input.chars || ''):
       name+'\n'+(input.then_run?String(input.path || '')+'\nFollow-up command: '+String(input.then_run.command || '')+'\n':'')+JSON.stringify(input).slice(0,4000));
-    const details = [current.cwd, 'Network only. Workspace write limits stay in place.',
+    const details = [current.cwd, escalation && 'Network only. Workspace write limits stay in place.',
       input.justification,operation].filter(Boolean).join('\n');
     const callId = event.toolCallId;
     const session = ctx.sessionManager?.getSessionId?.();
@@ -234,12 +258,11 @@ export function createCommandPermissions(getPolicy,review){
     if (decision.block) return decision;
     if (!unchanged() || ctx.signal?.aborted)
       return {block:true,reason:'Permissions changed during approval. Request approval again; nothing was executed.'};
+    if (!escalation && !escalatedInput) return;
     const {evidence} = decision;
     if (!evidenceUnchanged(evidence,current)) return {block:true,reason:'Reviewed script changed during approval; nothing was executed.'};
-    if(escalation || escalatedInput){
-      if(grants.size>=64)return {block:true,reason:'Too many pending command approvals.'};
-      grants.set(event.toolCallId,{fingerprint:key,expires:Date.now()+120000,evidence,signal:ctx.signal,unchanged});
-    }
+    if (grants.size >= 64) return {block:true,reason:'Too many pending command approvals.'};
+    grants.set(event.toolCallId,{fingerprint:key,expires:Date.now()+120000,evidence,signal:ctx.signal,unchanged});
   }
   return {authorize,authorizeService,resolve,clear};
 }

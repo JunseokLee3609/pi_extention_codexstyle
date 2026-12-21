@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {existsSync, realpathSync} from 'node:fs';
-import {mkdir, mkdtemp, rm, symlink, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {homedir, tmpdir} from 'node:os';
 import path from 'node:path';
 import {createRequire} from 'node:module';
@@ -44,11 +44,15 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   const runtime = await sdk.ModelRuntime.create({modelsPath:null, authPath:path.join(agentDir, 'auth.json'),
     modelsStorePath:path.join(agentDir,'models.json'), allowModelNetwork:false, refreshOnCreate:false});
   const settingsManager = sdk.SettingsManager.inMemory({retry:{enabled:false}});
-  const resourceLoader = new sdk.DefaultResourceLoader({cwd, agentDir, settingsManager,
-    noExtensions:true, noContextFiles:true, noSkills:true, noPromptTemplates:true, noThemes:true,
-    additionalExtensionPaths:[import.meta.dirname]});
+  const {builtInExtensions} = await import(root + '/dist/extensions/index.js');
+  const options = {cwd, agentDir, settingsManager, extensionFactories:builtInExtensions,
+    noContextFiles:true, noSkills:true, noPromptTemplates:true, noThemes:true,
+    additionalExtensionPaths:[import.meta.dirname]};
+  const resourceLoader = new sdk.DefaultResourceLoader(options);
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
+  assert.deepEqual(resourceLoader.getExtensions().warnings ?? [], []);
+  assert(resourceLoader.getExtensions().extensions.some(ext => ext.path === 'builtin:codemode'));
   const manager = sdk.SessionManager.inMemory(cwd);
   const message = {role:'assistant', api:model.api, provider:model.provider, model:model.id,
     timestamp:Date.now(), content:[{type:'text', text:'fixture'}], stopReason:'stop',
@@ -58,16 +62,22 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   const {session} = await sdk.createAgentSession({cwd, agentDir, settingsManager,
     resourceLoader, modelRuntime:runtime, model, sessionManager:manager});
   t.after(() => session.dispose());
-  let dialogs = 0;
+  let dialogs = 0, confirm = false;
+  const selections = [];
   const status = new Map();
   await session.bindExtensions({onError:e=>assert.fail(e.error), uiContext:{
-    setStatus:(k,v)=>status.set(k,v), notify(){}, select:async(_t,options)=>options[0],
-    input:async()=> 'typed', confirm:async()=>{dialogs++;return false;}
+    setStatus:(k,v)=>status.set(k,v), notify(){}, select:async(_t,options)=>{
+      const answer = selections.length ? selections.shift() : options[0];
+      if (answer === null) return undefined;
+      assert(options.includes(answer));
+      return answer;
+    },
+    input:async()=> 'typed', confirm:async()=>{dialogs++;return confirm;}
   }});
   const tools = session.getActiveToolNames();
   assert.deepEqual([...tools].sort(), ['read','write','edit','bash','grep','find','ls','exec_command',
     'write_stdin','arxiv_search','openalex_search','ketch_search','ketch_docs','ketch_scrape',
-    'get_goal','create_goal','update_goal','request_user_input','codemode','obs_recall','update_plan'].sort());
+    'get_goal','create_goal','update_goal','request_user_input','pi_codemode','obs_recall','update_plan'].sort());
   const reviews = [];
   let verdict = 'allow';
   runtime.hasConfiguredAuth = () => true;
@@ -163,9 +173,9 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   verdict = 'allow';
 
   // Codemode itself is model-only. Use a scripted stream, never a live model.
-  runtime.streamSimple = (selected, context) => {
+  runtime.streamSimple = (selected, context, options) => {
     const {tool, file} = JSON.parse(context.messages[0].content[0].text);
-    reviews.push({id:selected.id, tool});
+    reviews.push({id:selected.id, tool, reasoning:options.reasoning});
     const text = JSON.stringify({verdict:file?'block':'allow', reason:'nested fixture decision'});
     return {result:async()=>({content:[{type:'text',text}], stopReason:'stop'})};
   };
@@ -178,13 +188,14 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
       'try { text(await tools.write({path:"../escape",content:"no"})) } catch (error) { text(String(error)) }';
     const call = turns++ === 0;
     const output = {...message,timestamp:Date.now(),stopReason:call?'toolUse':'stop',
-      content:call?[{type:'toolCall',name:'codemode',arguments:{code},id:'cm'}]:[{type:'text',text:'done'}]};
+      content:call?[{type:'toolCall',name:'pi_codemode',arguments:{code},id:'cm'}]:[{type:'text',text:'done'}]};
     stream.push({type:'done',reason:output.stopReason,message:output});
     stream.end();
     return stream;
   };
   await session.prompt('Fixture only',{expandPromptTemplates:false});
-  const result = session.messages.find(item=>item.role==='toolResult' && item.toolName==='codemode');
+  assert(!session.getActiveToolNames().includes('codemode'));
+  const result = session.messages.find(item=>item.role==='toolResult' && item.toolName==='pi_codemode');
   const output = result.content.map(part=>part.text).join('\n');
   assert.match(output,/undefined[\s\S]*changed[\s\S]*fixture web[\s\S]*nested fixture decision/);
   assert.equal(reviews.filter(r=>r.tool==='ketch_search').length,4);
@@ -197,4 +208,102 @@ test('standalone Pi tools share the sandbox, command ownership and reviewed publ
   await command('pi-permissions','workspace-write');
   await assert.rejects(command('pi-permissions','danger-full-access'));
   assert.equal(existsSync(path.join(cwd,'no')),false);
+  const preferences = path.join(agentDir,'pi-codex-permissions.json');
+  const configure = args => command('pi-permissions',args);
+  const available = ['gpt-6-astra','gpt-6-luna'].map(id => runtime.getModel(model.provider,id));
+  runtime.getAvailableSnapshot = () => available;
+  selections.push('Review model','openai-codex/gpt-6-astra','high');
+  await configure('');
+  const initial = await readFile(preferences,'utf8');
+  assert.equal(JSON.parse(initial).reviewer.modelId,'gpt-6-astra');
+  selections.push('Review model','openai-codex/gpt-6-luna',null);
+  await configure('');
+  assert.equal(await readFile(preferences,'utf8'),initial);
+  await configure('reviewer openai-codex/gpt-6-astra high');
+  await configure('effort low');
+  await assert.rejects(configure('approval invalid'));
+  await assert.rejects(configure('effort off'), /Supported review effort/);
+  await assert.rejects(configure('reviewer missing/model'));
+  await assert.rejects(configure('approval full-access'));
+  await tool('read',{path:'../neighbor'},true);
+  assert.deepEqual(reviews.at(-1),{id:'gpt-6-astra',tool:'read',reasoning:'low'});
+  await tool('ketch_search',{query:'test'});
+  assert.deepEqual(reviews.at(-1),{id:'gpt-6-astra',tool:'ketch_search',reasoning:'low'});
+  const automaticCount = reviews.length;
+  selections.push('Approval policy','On request · ask before expanding access');
+  await configure('');
+  assert(!session.getActiveToolNames().includes('ketch_search'));
+  await tool('read',{path:'../neighbor'},true);
+  await tool('write',{path:'../declined',content:'blocked'},true);
+  assert.equal(dialogs,2);
+  assert(!existsSync(path.join(base,'declined')));
+  await tool('read',{path:'inside'});
+  assert.equal(dialogs,2);
+  confirm = true;
+  await tool('write',{path:'../manual',content:'approved'});
+  assert.equal(await readFile(path.join(base,'manual'),'utf8'),'approved');
+  await tool('read',{path:'../agent/private'},true);
+  assert.equal(dialogs,3);
+  confirm = false;
+  await configure('approval untrusted');
+  await tool('bash',{command:'pwd'});
+  assert.equal(dialogs,3);
+  await tool('write',{path:'inside',content:'no'},true);
+  await tool('bash',{command:'touch denied'},true);
+  assert(!existsSync(path.join(cwd,'denied')));
+  assert.equal(dialogs,5);
+  await configure('approval never');
+  await tool('read',{path:'../neighbor'},true);
+  await tool('bash',{...request,command:'touch denied'},true);
+  assert.equal(dialogs,5);
+  assert.equal(reviews.length,automaticCount);
+  await configure('approval auto-review');
+  assert(session.getActiveToolNames().includes('ketch_search'));
+  selections.push('Sandbox','read-only');
+  await configure('');
+  selections.push('Review effort','high');
+  await configure('');
+  assert.deepEqual(selections,[]);
+  const savedPolicy = JSON.parse(await readFile(preferences,'utf8'));
+  assert.deepEqual(savedPolicy,{mode:'read-only',approval:'auto-review',
+    reviewer:{provider:'openai-codex',modelId:'gpt-6-astra',thinkingLevel:'high'}});
+  assert.equal((await stat(preferences)).mode & 0o777,0o600);
+  // Rebuild Pi's loader and runtime, not just the command's local state.
+  const verifyRestart = async (expected, blocked) => {
+    const loader = new sdk.DefaultResourceLoader(options);
+    await loader.reload();
+    const next = await sdk.createAgentSession({cwd,agentDir,settingsManager,resourceLoader:loader,
+      modelRuntime:runtime, model, sessionManager:manager});
+    try {
+      const restarted = next.session;
+      const reports = [];
+      await restarted.bindExtensions({onError:e=>assert.fail(e.error),uiContext:{
+        setStatus(){},notify:value=>reports.push(value),confirm:async()=>assert.fail('unexpected confirmation')
+      }});
+      const runner = restarted.extensionRunner;
+      await runner.getCommand('pi-permissions').handler('show', runner.createCommandContext());
+      assert.match(reports.at(-1),expected);
+      const write = await restarted._executeNestedToolCall('test','write',{path:'inside',content:'denied'},{});
+      assert.equal(write.isError,true);
+      assert.equal(await readFile(path.join(cwd,'inside'),'utf8'),'changed');
+      const count = reviews.length;
+      const read = await restarted._executeNestedToolCall('test','read',{path:'../neighbor'},{});
+      assert.equal(read.isError,blocked);
+      assert.equal(reviews.length,count + (blocked ? 0 : 1));
+      if (!blocked) assert.deepEqual(reviews.at(-1), {id:'gpt-6-astra',tool:'read',reasoning:'high'});
+    } finally {
+      await next.session.dispose();
+    }
+  };
+  runtime.streamSimple = (selected,context,options) => {
+    reviews.push({id:selected.id,tool:JSON.parse(context.messages[0].content[0].text).tool,reasoning:options.reasoning});
+    return {result:async()=>({content:[{type:'text',text:JSON.stringify({verdict:'allow',reason:'test'})}],stopReason:'stop'})};
+  };
+  await verifyRestart(/read-only[\s\S]*gpt-6-astra · high/,false);
+  await configure('workspace-write');
+  await configure('approval never');
+  await configure('read-only');
+  await verifyRestart(/read-only[\s\S]*Never/,true);
+  await writeFile(preferences,'{broken');
+  await verifyRestart(/read-only[\s\S]*Never/,true);
 });

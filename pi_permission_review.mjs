@@ -1,4 +1,5 @@
 // Provider-neutral review of one exact command. Evidence never grants authority.
+import {getSupportedThinkingLevels} from '@earendil-works/pi-ai';
 import {realpathSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import path from 'node:path';
@@ -158,9 +159,9 @@ export async function reviewCommand(ctx,event,request,recordUsage){
   if(!reviewer || typeof registry?.streamSimple!=='function')throw new Error('Configured permission reviewer unavailable');
   const model=authenticatedReviewer(registry,reviewer.provider,reviewer.modelId);
   if(!model)throw new Error('Configured permission reviewer unavailable');
-  const levels=['off','minimal','low','medium','high','xhigh','max'];
-  const level=reviewer.thinkingLevel;
-  if(!levels.includes(level) || (!model.reasoning && level!=='off') || model.thinkingLevelMap?.[level]===null || (['xhigh','max'].includes(level) && typeof model.thinkingLevelMap?.[level]!=='string'))throw failure('reasoning_unavailable','Configured permission reviewer reasoning unavailable');
+  const level = reviewer.thinkingLevel;
+  if (!getSupportedThinkingLevels(model).includes(level))
+    throw failure('reasoning_unavailable','Configured permission reviewer reasoning unavailable');
   const evidence=reviewEvidence(event,ctx,request);
   const timeout = AbortSignal.timeout(20000);
   const signal = ctx.signal ? AbortSignal.any([ctx.signal,timeout]) : timeout;

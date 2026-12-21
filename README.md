@@ -55,15 +55,49 @@ pi
 
 In the terminal, `pi list` should include `git:github.com/JunseokLee3609/pi_extention_codexstyle`. Inside Pi, run `/pi-permissions` to check the workspace path, permission mode and reviewer without sending a model request.
 
+#### Default reviewer
+
 Use `/login` in Pi and choose OpenAI Codex. The account needs access to `openai-codex/gpt-6-luna` for automatic review. Select the main model in Pi. The package does not install credentials or alter your model catalog.
 
+#### Startup messages
+
+- **No models available** — sign in with `/login` and check `/model`. If your account lacks the default reviewer, select an available review model in `/pi-permissions`.
+- **fd installed** — Pi downloaded the file finder used by terminal autocomplete. Pi reuses the local copy on subsequent starts.
+- **builtin:codemode** — version 0.4.0 registers the sandboxed tool as `pi_codemode` and leaves the built-in out of the active tool list. You can keep Pi's default configuration.
+
+To update this extension in the current profile, run the following in your shell, then use `/reload` inside Pi or start a new Pi process.
+
+```sh
+pi update git:github.com/JunseokLee3609/pi_extention_codexstyle
+```
+
+<details>
+<summary>Legacy workaround for version 0.3.0 only</summary>
+
 In `pi config`, disable the built-in Codemode entry if Pi reports a duplicate. This package registers Pi's Codemode with nested model access disabled. Restart Pi after changing extension settings.
+
+</details>
 
 Tested on macOS with Pi 1.5.2, Node.js 26 and Python 3. The command sandbox requires macOS sandbox-exec or a compatible Linux isolation backend. Commands fail if isolation cannot be established.
 
 ## Permissions
 
 Start Pi in the project directory. Use `/pi-permissions` to inspect the workspace and policy. Choose `/pi-permissions read-only` or `/pi-permissions workspace-write`. The default is workspace-write.
+
+Open `/pi-permissions` when Pi is idle to select the sandbox, approval policy, reviewer and review effort. Use `/pi-permissions show` to inspect without editing. Preferences persist in the current Pi profile's `pi-codex-permissions.json`. Each new session reads its own workspace from the current directory.
+
+| Command inside Pi | Behaviour |
+| --- | --- |
+| `/pi-permissions approval auto-review` | **Approve for me** (default). The selected AI reviews requests to expand access. Public search requires a positive AI decision every time. |
+| `/pi-permissions approval on-request` | Ask the user before an external file operation or a network expansion. |
+| `/pi-permissions approval untrusted` | Also ask for workspace edits, non-trusted commands and interactive input. |
+| `/pi-permissions approval never` | Deny access expansions without a prompt. |
+| `/pi-permissions reviewer openai-codex/gpt-6-luna medium` | Select an authenticated reviewer and supported reasoning effort. |
+| `/pi-permissions effort low` | Change only the reviewer's reasoning effort. |
+
+Public search is available only in **Approve for me**. The reviewer can receive proposed actions and task context. Choose a provider you trust. Changing it leaves the main model and SoL-Pi log reducer unchanged.
+
+### Default policy details
 
 - Direct `read`, `write` and `edit` calls outside the workspace require an individual review. Protected locations such as Pi state and SSH keys stay blocked. Read-only mode blocks file changes.
 - Bash and `exec_command` run under the OS sandbox. Expanded permission requests cover networking for one command. Writes remain restricted. Ordinary shell reads and `grep`, `find` and `ls` follow OS read permissions and protected-path exclusions. They can read other accessible files outside the workspace.
@@ -73,7 +107,7 @@ Start Pi in the project directory. Use `/pi-permissions` to inspect the workspac
 
 ## Tools and context
 
-- `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `exec_command`, `write_stdin`, `codemode`
+- `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `exec_command`, `write_stdin`, `pi_codemode`
 - `ketch_search`, `ketch_docs`, `ketch_scrape`, `arxiv_search`, `openalex_search`
 - `request_user_input`, `get_goal`, `create_goal`, `update_goal`, `update_plan`, `obs_recall`
 

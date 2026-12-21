@@ -147,7 +147,7 @@ def image_info(data):
 
 def file_scope(policy, operation, filename):
     """Return metadata only. Never read the external file before a decision."""
-    if (operation not in ('read', 'write', 'edit') or policy.get('approval') != 'auto-review'
+    if (operation not in ('read', 'write', 'edit') or policy.get('approval') not in ('auto-review', 'on-request', 'untrusted')
             or policy.get('mode') not in ('workspace-write', 'workspace-network', 'read-only')):
         raise PermissionError('File review is unavailable for this policy')
     path = permitted(filename, policy)
@@ -493,8 +493,7 @@ def run(request, update=None):
     if reviewed_path is not None and path != reviewed_path:
         raise PermissionError('The reviewed path changed')
     if tool == 'read':
-        if (policy.get('approval') == 'auto-review'
-                and grant is None and not path.is_relative_to(Path(policy['cwd']).resolve())):
+        if grant is None and not path.is_relative_to(Path(policy['cwd']).resolve()):
             raise PermissionError('Reading another workspace requires a one-time review')
         return read_range(path, args, grant)
     if tool not in ('write','edit'):
