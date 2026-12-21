@@ -6,14 +6,14 @@ A terminal extension for Pi. It runs inside Pi and uses Pi's model registry and 
 
 ### 1. Install Pi
 
-Choose **one** row. If `pi --version` already works, skip to step 2. For npm, pnpm, Yarn Classic and Bun, check that `node --version` reports Node.js 22.19 or later. These commands pin Pi 1.5.2, the version tested with this extension. Homebrew and Nix track their current releases.
+Choose **one** row. If `pi --version` already works, skip to step 2. For npm, pnpm, Yarn Classic and Bun, check that `node --version` reports Node.js 22.19 or later. The npm, pnpm, Yarn and Bun commands install the latest stable Pi release from npm. Homebrew and Nix follow their own release schedules.
 
 | Package manager | Run in your terminal |
 | --- | --- |
-| [npm](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/quickstart.md) | `npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.5.2` |
-| [pnpm](https://pnpm.io/cli/add) | `pnpm add -g @earendil-works/pi-coding-agent@1.5.2` |
-| [Yarn Classic (1.x)](https://classic.yarnpkg.com/lang/en/docs/cli/global/) | `yarn global add @earendil-works/pi-coding-agent@1.5.2 --ignore-scripts` |
-| [Bun](https://bun.com/docs/pm/cli/add) | `bun add -g @earendil-works/pi-coding-agent@1.5.2` |
+| [npm](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/quickstart.md) | `npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest` |
+| [pnpm](https://pnpm.io/cli/add) | `pnpm add -g @earendil-works/pi-coding-agent@latest` |
+| [Yarn Classic (1.x)](https://classic.yarnpkg.com/lang/en/docs/cli/global/) | `yarn global add @earendil-works/pi-coding-agent@latest --ignore-scripts` |
+| [Bun](https://bun.com/docs/pm/cli/add) | `bun add -g @earendil-works/pi-coding-agent@latest` |
 | [Homebrew](https://formulae.brew.sh/formula/pi-coding-agent) | `brew install pi-coding-agent` |
 | [Nix](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/quickstart.md) | `nix profile add github:earendil-works/pi/stable` |
 
@@ -57,28 +57,25 @@ In the terminal, `pi list` should include `git:github.com/JunseokLee3609/pi_exte
 
 #### Default reviewer
 
-Use `/login` in Pi and choose OpenAI Codex. The account needs access to `openai-codex/gpt-6-luna` for automatic review. Select the main model in Pi. The package does not install credentials or alter your model catalog.
+Use `/login` in Pi and choose OpenAI Codex. The default reviewer is `openai-codex/gpt-6-luna` at medium effort. If your account lacks access, choose another authenticated model in `/pi-permissions`. Select the main model in Pi. The package does not install credentials or alter your model catalog.
 
 #### Startup messages
 
 - **No models available** — sign in with `/login` and check `/model`. If your account lacks the default reviewer, select an available review model in `/pi-permissions`.
 - **fd installed** — Pi downloaded the file finder used by terminal autocomplete. Pi reuses the local copy on subsequent starts.
-- **builtin:codemode** — version 0.4.0 registers the sandboxed tool as `pi_codemode` and leaves the built-in out of the active tool list. You can keep Pi's default configuration.
+- **builtin:codemode** — the extension registers the sandboxed tool as `pi_codemode` and leaves the built-in out of the active tool list. You can keep Pi's default configuration.
 
-To update this extension in the current profile, run the following in your shell, then use `/reload` inside Pi or start a new Pi process.
+### 5. Update an existing installation
+
+Use the same Pi profile you used for installation. To update only this extension, run the command below in your shell, then use `/reload` inside Pi or restart Pi.
 
 ```sh
 pi update git:github.com/JunseokLee3609/pi_extention_codexstyle
 ```
 
-<details>
-<summary>Legacy workaround for version 0.3.0 only</summary>
+To update Pi itself, use your original package manager. For npm, pnpm, Yarn or Bun, rerun the matching `@latest` command in step 1, then check `pi --version`.
 
-In `pi config`, disable the built-in Codemode entry if Pi reports a duplicate. This package registers Pi's Codemode with nested model access disabled. Restart Pi after changing extension settings.
-
-</details>
-
-Tested on macOS with Pi 1.5.2, Node.js 26 and Python 3. The command sandbox requires macOS sandbox-exec or a compatible Linux isolation backend. Commands fail if isolation cannot be established.
+Pi Codex Style **0.5.0** was tested on macOS with **Pi 1.10.0**, Node.js 26 and Python 3. The command sandbox requires macOS sandbox-exec or a compatible Linux isolation backend. Commands fail if isolation cannot be established.
 
 ## Permissions
 
@@ -89,21 +86,22 @@ Open `/pi-permissions` when Pi is idle to select the sandbox, approval policy, r
 | Command inside Pi | Behaviour |
 | --- | --- |
 | `/pi-permissions approval auto-review` | **Approve for me** (default). The selected AI reviews requests to expand access. Public search requires a positive AI decision every time. |
-| `/pi-permissions approval on-request` | Ask the user before an external file operation or a network expansion. |
+| `/pi-permissions approval on-request` | Ask before writing outside the workspace or expanding command permissions. |
 | `/pi-permissions approval untrusted` | Also ask for workspace edits, non-trusted commands and interactive input. |
 | `/pi-permissions approval never` | Deny access expansions without a prompt. |
 | `/pi-permissions reviewer openai-codex/gpt-6-luna medium` | Select an authenticated reviewer and supported reasoning effort. |
 | `/pi-permissions effort low` | Change only the reviewer's reasoning effort. |
+| `/approve` | Select a recent denial and confirm one retry of that exact action. The reviewer can still deny it. |
 
-Public search is available only in **Approve for me**. The reviewer can receive proposed actions and task context. Choose a provider you trust. Changing it leaves the main model and SoL-Pi log reducer unchanged.
+Public search requires **workspace-write** and **Approve for me**. The reviewer can receive proposed actions and task context. Choose a provider you trust. Changing it leaves the main model and SoL-Pi log reducer unchanged.
 
 ### Default policy details
 
-- Direct `read`, `write` and `edit` calls outside the workspace require an individual review. Protected locations such as Pi state and SSH keys stay blocked. Read-only mode blocks file changes.
-- Bash and `exec_command` run under the OS sandbox. Expanded permission requests cover networking for one command. Writes remain restricted. Ordinary shell reads and `grep`, `find` and `ls` follow OS read permissions and protected-path exclusions. They can read other accessible files outside the workspace.
-- Luna receives the proposed operation, recent task context and relevant evidence. It may allow, block or ask for confirmation. If review is unavailable, external file calls and public searches stop. Network commands may request explicit manual approval.
+- You can read ordinary files and installed skills outside the workspace without a prompt. External writes and edits require review. Credentials and session storage remain private. Read-only mode blocks file changes.
+- Bash and `exec_command` run under the OS sandbox. A command can request network access or write access to specific files for one invocation. A file grant does not include its parent directory. Ordinary shell reads and `grep`, `find` and `ls` follow OS read permissions and protected-path exclusions. They can read other accessible files outside the workspace.
+- Luna receives the proposed operation, recent task context and relevant evidence. It may allow, block or ask for confirmation. A denial does not open a second approval dialog. If the review fails or times out, the action does not run.
 - Public searches require a fresh positive review on every call, with no confirmation dialog. Approved public queries or URLs go to Exa, arXiv or OpenAlex. An optional user-installed Ketch helper in the Pi profile takes precedence for web searches.
-- Only tools registered by this extension are selected. Other installed extensions and commands entered directly by the terminal user run under Pi's own trust model.
+- Use `pi_tool_search` to discover tools from configured MCP servers and `call_tool` to invoke them. Approval depends on the tool and policy. Commands entered directly by the terminal user follow Pi's own trust model.
 
 ## Tools and context
 
@@ -125,7 +123,7 @@ See [SoL-Pi license](vendor/sol-pi/LICENSE) and [third-party notices](vendor/sol
 pi remove git:github.com/JunseokLee3609/pi_extention_codexstyle
 ```
 
-Re-enable built-in Codemode if you disabled it. The profile, session history and sign-in stay in place.
+The profile, session history and sign-in stay in place.
 
 ## Verify
 
