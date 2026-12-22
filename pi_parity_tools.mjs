@@ -45,7 +45,7 @@ function boundRequest(event,ctx,getPolicy) {
     session === ctx.sessionManager?.getSessionId?.() && session === executionContext?.sessionManager?.getSessionId?.();
 }
 
-function freezeArguments(args) {
+export function freezeArguments(args) {
   if (args && typeof args === 'object') {
     for (const value of Object.values(args)) freezeArguments(value);
     Object.freeze(args);

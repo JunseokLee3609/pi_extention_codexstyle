@@ -1,12 +1,14 @@
+import {fileURLToPath} from 'node:url';
+import {createRequire} from 'node:module';
 import {spawn} from 'node:child_process';
-import {randomBytes} from 'node:crypto';
-import {existsSync, lstatSync, realpathSync} from 'node:fs';
-import {homedir} from 'node:os';
+import {createHash, randomBytes} from 'node:crypto';
+import {existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
+import {homedir, tmpdir} from 'node:os';
 import path from 'node:path';
 import {createCommandPermissions, registerFileFinder, registerTools} from '../pi_tool_adapter.mjs';
 import {registerShellTools} from '../pi_shell_adapter.mjs';
-import {registerSearchTools, registerParityTools, isMcpTool, approveMcp, mcpMode} from '../pi_parity_tools.mjs';
-import {reviewCommand, reviewFailureCode} from '../pi_permission_review.mjs';
+import {registerSearchTools, registerParityTools, isMcpTool, approveMcp, freezeArguments, mcpMode} from '../pi_parity_tools.mjs';
+import {isFullAccess, reviewCommand, reviewFailureCode, sensitiveReviewInput} from '../pi_permission_review.mjs';
 import {serviceSettings, userRules} from './command-policy.mjs';
 import {sessionDefaults, sessionReviewer} from './settings.mjs';
 
@@ -127,6 +129,217 @@ function sessionWriter(launch = spawn) {
   return {claim,release,owns:id => !!id && owner === id};
 }
 
+// Only this reviewed npm build has the ownership checks, launch protocol and
+// mandatory child-extension API used below. A version string is not proof.
+const bundleDigest = 'e3a24607ffc26c24731d3dbb86cdccd3d96bf7e58a14c5d70f4af632d29366a6';
+const requireModule = createRequire(import.meta.url);
+const enginePath = fileURLToPath(import.meta.url);
+const sha256 = data => createHash('sha256').update(data).digest();
+const queries = new Set(['subagent_status','subagent_wait','subagent_agents']);
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const only = (input,fields) => Object.keys(input).every(key => fields.includes(key));
+const stopped = reason => ({block:true,reason});
+
+function trustedFile(file,limit) {
+  const stat = lstatSync(file);
+  if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o022 ||
+      stat.size > limit || stat.nlink !== 1) throw new Error('Unsafe Pi runtime file');
+  return [stat.dev,stat.ino,stat.size,stat.ctimeMs].join('/');
+}
+
+function verifyPackage(entry,agentDir) {
+  const root = realpathSync(path.join(agentDir,'npm/node_modules/pi-subagents'));
+  const bundle = path.join(root,'bundle');
+  if (entry !== path.join(bundle,'index.js') || realpathSync(bundle) !== bundle) return;
+  const files = readdirSync(bundle).filter(name => name.endsWith('.js')).sort();
+  const digest = createHash('sha256');
+  const identities = new Map();
+  for (const name of ['package.json',...files.map(name => 'bundle/'+name)]) {
+    const file = path.join(root,name);
+    identities.set(file,trustedFile(file,8*1024*1024));
+    digest.update(name + '\0').update(sha256(readFileSync(file)));
+  }
+  if (digest.digest('hex') !== bundleDigest) return;
+  const unchanged = () => {
+    for (const [file,id] of identities)
+      if (trustedFile(file,8*1024*1024) !== id) return false;
+    return true;
+  };
+  const {registerRequiredChildExtensions} = requireModule(path.join(bundle,'required-child-extensions.js'));
+  const {registerSubagentCapabilityCeiling} = requireModule(path.join(bundle,'capability-ceiling.js'));
+  return {entry,unchanged,registerRequiredChildExtensions,registerSubagentCapabilityCeiling};
+}
+
+// The package retains this path for delayed, resumed and nested launches.
+// Never overwrite a previous launch's policy or store the viewer transport key.
+function childEntry(agentDir,policy) {
+  const snapshot = {agentDir,policy:{}};
+  for (const key of ['mode','approval','cwd','reviewer','scope','workspaceRoots','readOnlyRoots',
+    'denyRoots','privateRoots','skillHomes','mcpServers','mcpUnavailable','mcpApprovals','webSearch'])
+    if (policy[key] !== undefined) snapshot.policy[key] = policy[key];
+  const python = policy.runtime?.python ?? process.env.WWW_PI_PYTHON;
+  const helper = policy.runtime?.helper ?? process.env.WWW_PI_HELPER;
+  if (!path.isAbsolute(python || '') || !path.isAbsolute(helper || ''))
+    throw new Error('Missing sandbox runtime');
+  snapshot.policy.runtime = {python,helper};
+  const code = 'import {registerChild} from '+JSON.stringify(enginePath)+';\n' +
+    'export default pi => registerChild(pi,import.meta.url,'+JSON.stringify(snapshot)+');\n';
+  const folder = path.join(realpathSync(agentDir),'codexstyle-children');
+  mkdirSync(folder,{recursive:true,mode:0o700});
+  const stat = lstatSync(folder);
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || stat.mode & 0o077)
+    throw new Error('Invalid child policy directory');
+  const file = path.join(folder,sha256(code).toString('hex')+'.mjs');
+  try { writeFileSync(file,code,{flag:'wx',mode:0o600}); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const identity = trustedFile(file,512*1024);
+  if (readFileSync(file,'utf8') !== code) throw new Error('Child policy changed');
+  return {file,valid:() => trustedFile(file,512*1024) === identity};
+}
+
+function runOwner(id) {
+  const directory = process.env.PI_SUBAGENTS_TEMP_ROOT?.trim() ||
+    path.join(tmpdir(),'pi-subagents-uid-' + process.getuid());
+  const root = realpathSync(directory);
+  const stat = lstatSync(root);
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || stat.mode & 0o022) return;
+  const file = path.join(root,'async-subagent-runs',id,'status.json');
+  if (realpathSync(file) !== file) return;
+  trustedFile(file,2*1024*1024);
+  const status = JSON.parse(readFileSync(file,'utf8'));
+  if (status.runId === id) return status.sessionId;
+}
+
+function ordinaryLaunch(input,policy,offer=false) {
+  const fields = ['agent','task','cwd','model','async','worktree','output'];
+  if (offer) fields.push('workflowRunId','key');
+  else fields.push('label','context','timeoutMs','tasks');
+  if (!input || typeof input !== 'object' || !only(input,fields) ||
+      input.worktree || (input.output !== undefined && input.output !== false) ||
+      (input.cwd !== undefined && realpathSync(path.resolve(policy.cwd,input.cwd)) !== realpathSync(policy.cwd))) return false;
+  if (input.tasks !== undefined) {
+    return !input.agent && !input.task && Array.isArray(input.tasks) && input.tasks.length > 0 &&
+      input.tasks.every(task => task && !task.tasks && ordinaryLaunch(task,policy));
+  }
+  return typeof input.agent === 'string' && /^[\w-][\w.-]*$/.test(input.agent) &&
+    typeof input.task === 'string' && !!input.task.trim();
+}
+
+export function subagentPolicy(pi,agentDir) {
+  let provider, binding;
+  function release() {
+    binding?.required.dispose();
+    binding?.ceiling.dispose();
+    binding = undefined;
+  }
+  pi.on('session_shutdown',release);
+
+  function configure(tool,ctx,policy,names) {
+    release();
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    if (!sessionId || !tool || policy.scope === 'study' || isFullAccess(policy) ||
+        !['read-only','workspace-write','workspace-network'].includes(policy.mode) ||
+        !['on-request','auto-review','untrusted','never'].includes(policy.approval)) return;
+    let ceiling;
+    try {
+      const entry = realpathSync(tool.sourceInfo.path);
+      if (provider?.entry !== entry) provider = verifyPackage(entry,agentDir);
+      if (!provider?.unchanged()) return;
+      const child = childEntry(agentDir,policy);
+      const allowedTools = ['read','grep','find','ls','bash','edit','write','exec_command','write_stdin']
+        .filter(name => names.has(name) && (policy.mode !== 'read-only' || !['write','edit'].includes(name)));
+      allowedTools.push('contact_supervisor');
+      for (const name of names) if (name.startsWith('mcp__')) allowedTools.push(name);
+      ceiling = provider.registerSubagentCapabilityCeiling({
+        sessionId,source:'codexstyle',ceiling:{allowedTools}
+      });
+      const required = provider.registerRequiredChildExtensions({
+        sessionId,extensions:[{id:'codexstyle',path:child.file}],requireForAllRunners:true
+      });
+      binding = {sessionId,policy,child,ceiling,required};
+    } catch {
+      ceiling?.dispose();
+      // Missing optional integration must never grant host execution.
+    }
+  }
+
+  function internalQuery(tool,policy) {
+    if (!binding || binding.policy !== policy || !queries.has(tool?.name)) return false;
+    try { return realpathSync(tool.sourceInfo.path) === provider.entry; }
+    catch { return false; }
+  }
+
+  function decide(event,ctx,policy,tool) {
+    if (policy.scope === 'study' || isFullAccess(policy)) return;
+    const name = event.toolName;
+    if (!queries.has(name) && !['subagent','subagent_launch'].includes(name)) return;
+    try {
+      const session = ctx.sessionManager?.getSessionId?.();
+      if (!provider || realpathSync(tool.sourceInfo.path) !== provider.entry) return;
+      if (!binding || binding.policy !== policy || binding.sessionId !== session ||
+          !event.toolCallId || typeof event.toolCallId !== 'string' ||
+          !binding.child.valid() || !provider.unchanged() || ctx.signal?.aborted)
+        return stopped('The subagent policy changed. Reload the session before retrying.');
+      const input = event.input ?? {};
+      if (sensitiveReviewInput(input)) return stopped('Protected data cannot be passed to a child.');
+      if (name === 'subagent_status' || name === 'subagent_wait') {
+        const status = name === 'subagent_status';
+        if (!only(input,status ? ['id','view','index','lines'] : ['id','all','nonBlocking','stopOnAttention','timeoutMs'])) return;
+        if (status && (![undefined,'transcript','fleet','children'].includes(input.view) ||
+            (input.index !== undefined && (!Number.isSafeInteger(input.index) || input.index < 0)) ||
+            (input.lines !== undefined && (!Number.isSafeInteger(input.lines) || input.lines < 1 || input.lines > 500)))) return;
+        // pi-subagents uses the Pi header ID for permission registrations,
+        // but uses the session file (when persisted) for run ownership.
+        const owner = ctx.sessionManager.getSessionFile?.() ?? session;
+        if (input.id !== undefined && (typeof input.id !== 'string' || !uuid.test(input.id) ||
+            runOwner(input.id) !== owner)) return stopped('No matching subagent run in this session.');
+      } else if (name === 'subagent_agents') {
+        if (!only(input,['agent','search','agentScope'])) return;
+      } else if (!ordinaryLaunch(input,policy,name === 'subagent_launch')) return;
+      freezeArguments(input);
+      return {block:false};
+    } catch {
+      return stopped('The subagent source, session or run could not be verified.');
+    }
+  }
+  return {configure,decide,internalQuery};
+}
+
+// The subagent runtime loads this as a mandatory extension. Let it narrow the
+// tool list for each role. Never activate tools omitted by its own plan.
+export function registerChild(pi,source,{agentDir,policy}) {
+  const entry = realpathSync(fileURLToPath(source));
+  const getPolicy = () => policy;
+  const permissions = createCommandPermissions(getPolicy,automaticReviewer(pi),{rules:userRules(agentDir)});
+  registerTools(pi,getPolicy,false,permissions);
+  const shells = registerShellTools(pi,getPolicy,permissions);
+  const lookup = name => pi.getAllTools().find(tool => tool.name === name);
+  pi.on('tool_call',async (event,ctx) => {
+    const name = event.toolName;
+    const tool = lookup(name);
+    const origin = tool?.sourceInfo?.path;
+    try {
+      if (!origin || ctx.signal?.aborted || realpathSync(ctx.cwd) !== realpathSync(policy.cwd))
+        return {block:true,reason:'The child is outside the parent workspace or the call was cancelled.'};
+      if (origin === '<inline:pi-subagents:prompt-runtime>' &&
+          ['contact_supervisor','structured_output'].includes(name)) return;
+      if (isMcpTool(tool))
+        return await approveMcp(event,ctx,policy,permissions,getPolicy,lookup);
+      if (!path.isAbsolute(origin) || realpathSync(origin) !== entry ||
+          !['read','write','edit','bash','grep','find','ls','exec_command','write_stdin'].includes(name))
+        return {block:true,reason:'This tool is outside the inherited child policy.'};
+      return await permissions.authorize(event,ctx,{
+        escalatedInput:name === 'write_stdin' && shells.requiresInputApproval(event.input || {})
+      });
+    } catch {
+      return {block:true,reason:'The inherited tool policy could not be checked.'};
+    }
+  });
+  pi.on('before_agent_start',() => permissions.clear());
+  pi.on('agent_end',() => permissions.clear());
+  pi.on('session_shutdown',() => permissions.clear(true));
+}
+
 const base = ['read','write','edit','bash','grep','find','ls','request_user_input'];
 const goals = ['get_goal','create_goal','update_goal'];
 
@@ -168,6 +381,7 @@ export function registerEngine(pi, options) {
   // Pi has already loaded the member's installed extensions. Preserve its
   // activation choices, but never let a project shadow managed capabilities.
   const installed = new Map();
+  const children = subagentPolicy(pi,agentDir);
   const managed = new Set([...standard, ...advanced, 'codemode', 'tool_search',
     'request_user_input_async', 'workspace_view', 'obs_recall', 'update_plan',
     'create_image', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']);
@@ -185,7 +399,7 @@ export function registerEngine(pi, options) {
       if (!inside && !(source.scope === 'user' && source.origin === 'package')) return;
       const stat = lstatSync(file);
       if (stat.isFile() && stat.uid === process.getuid() && !(stat.mode & 0o022))
-        return [file,stat.dev,stat.ino,stat.size,stat.mtimeMs].join('\0');
+        return [file,stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join('\0');
     } catch { /* An uninstalled or moved extension is no longer active. */ }
   }
   function owned(tool) {
@@ -200,7 +414,7 @@ export function registerEngine(pi, options) {
     if (installed.has(name)) {
       const current = pi.getAllTools().find(tool => tool.name === name);
       return installed.get(name) === installedSource(current) &&
-        permissions.canRequestExtension(policy,name);
+        (permissions.canRequestExtension(policy,name) || children.internalQuery(current,policy));
     }
     if (name === 'create_image')
       return ctx.model?.provider === 'antigravity' && ['workspace-network','danger-full-access'].includes(policy.mode);
@@ -226,6 +440,15 @@ export function registerEngine(pi, options) {
       if (owned(tool) && available(tool.name,ctx,policy,ready)) names.add(tool.name);
       if (ready && (sol?.accepts(tool) || (isMcpTool(tool) && tool.exposure === 'direct' && mcpMode(policy,tool) !== 'disabled'))) names.add(tool.name);
     }
+    const childTool = ready && installed.has('subagent') && lookup('subagent');
+    children.configure(childTool,ctx,policy,names);
+    if (ready && !permissions.canRequestExtension(policy,'subagent')) {
+      for (const tool of pi.getAllTools()) {
+        if (children.internalQuery(tool,policy) && installed.has(tool.name) &&
+            available(tool.name,ctx,policy,ready) && ['direct','model-only'].includes(tool.exposure))
+          names.add(tool.name);
+      }
+    }
     pi.setActiveTools([...names]);
     shells.reconcile();
   }
@@ -241,7 +464,9 @@ export function registerEngine(pi, options) {
       return {block:true,reason:'The requested tool is not available under the current policy.'};
     if (installed.has(name)) {
       const valid = () => installed.get(name) === installedSource(lookup(name));
-      return permissions.authorizeExtension(event,ctx,tool.sourceInfo.path,valid);
+      const local = children.decide(event,ctx,policy,tool);
+      if (local) return local.block ? local : undefined;
+      return permissions.authorizeExtension(event,ctx,tool.sourceInfo.path,valid,agentDir);
     }
     if (!owned(tool))
       return {block:true,reason:'The requested tool is not provided by its registered owner.'};

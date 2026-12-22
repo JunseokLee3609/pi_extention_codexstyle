@@ -394,3 +394,96 @@ test('clean installs return Pi tool results for bundled web search, docs and pag
     syncBuiltinESMExports();
   }
 });
+
+test('installed extension review binds the entry code and ignores tool-supplied filenames',async t => {
+  const {createCommandPermissions} = await import('./pi_tool_adapter.mjs');
+  const {reviewEvidence,installedEvidence} = await import('./pi_permission_review.mjs');
+  const agent = await mkdtemp(path.join(tmpdir(),'pi-entry-'));
+  t.after(() => rm(agent,{recursive:true,force:true}));
+  const folder = path.join(agent,'extensions');
+  await mkdir(folder);
+  const entry = path.join(folder,'entry.mjs');
+  const other = path.join(agent,'private.js');
+  const code = 'export default function fixture() {}';
+  await writeFile(entry,code,{mode:0o600});
+  await writeFile(other,'DO_NOT_INCLUDE');
+  await symlink(other,path.join(folder,'link.mjs'));
+  assert.equal(installedEvidence(path.join(folder,'link.mjs'),agent),undefined);
+  const policy = {cwd:agent,mode:'workspace-write',approval:'auto-review'};
+  const ctx = {sessionManager:{getSessionId:()=>'fixture'}};
+  const event = {toolCallId:'test',toolName:'fixture_extension',input:{path:other,then_run:{command:'node private.js'}}};
+  let attempts = 0;
+  const permissions = createCommandPermissions(() => policy,async (call,context,request) => {
+    attempts++;
+    const evidence = reviewEvidence(call,context,request);
+    assert.equal(JSON.parse(evidence.text).sourceEvidence[0].text,code);
+    assert(!evidence.text.includes('DO_NOT_INCLUDE'));
+    await writeFile(entry,'export default function changed() {}');
+    return {allowed:true,reason:'test',evidence:evidence.files};
+  });
+  const decision = await permissions.authorizeExtension(event,ctx,entry,() => true,agent);
+  assert.equal(attempts,1);
+  assert.equal(decision.block,true);
+  assert.match(decision.reason,/changed during review/);
+  await writeFile(entry,'const password = "secret";');
+  assert.equal(installedEvidence(entry,agent),undefined);
+});
+
+const packageRoot = path.join(homedir(),'.pi/agent/npm/node_modules/pi-subagents');
+test('subagent ownership follows Pi persistence and child permissions stay bound to the parent',
+  {skip:!existsSync(path.join(packageRoot,'bundle/required-child-extensions.js'))},async t => {
+    const {subagentPolicy} = await import('./pi-context/engine.mjs');
+    const {cp} = await import('node:fs/promises');
+    const base = await mkdtemp(path.join(tmpdir(),'pi-policy-'));
+    const previous = process.env.PI_SUBAGENTS_TEMP_ROOT;
+    const agent = path.join(base,'agent');
+    const installed = path.join(agent,'npm/node_modules/pi-subagents');
+    const id = '12345678-0000-4000-8000-123456789012';
+    const run = path.join(base,'async-subagent-runs',id);
+    process.env.PI_SUBAGENTS_TEMP_ROOT = base;
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PI_SUBAGENTS_TEMP_ROOT;
+      else process.env.PI_SUBAGENTS_TEMP_ROOT = previous;
+      await rm(base,{recursive:true,force:true});
+    });
+    await mkdir(installed,{recursive:true});
+    await mkdir(run,{recursive:true});
+    await cp(path.join(packageRoot,'bundle'),path.join(installed,'bundle'),{recursive:true});
+    await cp(path.join(packageRoot,'package.json'),path.join(installed,'package.json'));
+    let shutdown;
+    const guard = subagentPolicy({on:(name,handler) => {if(name==='session_shutdown') shutdown=handler;}},agent);
+    t.after(() => shutdown());
+    const entry = path.join(installed,'bundle/index.js');
+    const tool = {sourceInfo:{path:entry},name:'subagent_status'};
+    const sessionFile = path.join(agent,'saved.jsonl');
+    let persisted = false;
+    const ctx = {sessionManager:{getSessionId:()=>'parent',getSessionFile:()=>persisted ? sessionFile : undefined}};
+    const policy = {cwd:base,mode:'workspace-write',approval:'auto-review',
+      runtime:{python:'/usr/bin/python3',helper:path.join(import.meta.dirname,'pi_tools.py')}};
+    guard.configure(tool,ctx,policy,new Set(['read','write','bash']));
+    const registrations = globalThis[Symbol.for('pi-subagents.required-child-extensions.v1')].bySession;
+    const [required] = registrations.get('parent');
+    assert(required.requireForAllRunners);
+    const decide = (toolName,input) => guard.decide({toolName,input,toolCallId:'id'},ctx,policy,{...tool,name:toolName});
+    for (const owner of ['parent',sessionFile]) {
+      persisted = owner === sessionFile;
+      await writeFile(path.join(run,'status.json'),JSON.stringify({sessionId:owner,runId:id}),{mode:0o600});
+      for (const lines of [3,13,500])
+        assert.equal(decide('subagent_status',{id,view:'transcript',lines}).block,false);
+    }
+    await writeFile(path.join(run,'status.json'),JSON.stringify({sessionId:'other',runId:id}));
+    assert(decide('subagent_status',{id,view:'transcript',lines:13}).block);
+    assert(decide('subagent_status',{id:'../outside'}).block);
+    assert.equal(decide('subagent_status',{dir:base}),undefined);
+    const task = {agent:'worker',task:'Read the fixture'};
+    assert.equal(decide('subagent',task).block,false);
+    assert.equal(decide('subagent_launch',{...task,workflowRunId:id,key:'lane'}).block,false);
+    assert.equal(decide('subagent',{...task,output:'../outside'}),undefined);
+    assert.equal(decide('subagent_launch',{...task,commands:[{command:'pwd'}]}),undefined);
+    assert.equal(guard.internalQuery({...tool,sourceInfo:{path:required.path}},policy),false);
+    assert.equal(guard.internalQuery(tool,{...policy,mode:'read-only'}),false);
+    await writeFile(path.join(installed,'bundle/required-child-extensions.js'),'changed');
+    assert(decide('subagent_status',{}).block);
+    shutdown();
+    assert.equal(registrations.has('parent'),false);
+  });

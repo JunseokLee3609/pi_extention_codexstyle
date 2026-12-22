@@ -1,5 +1,5 @@
 import {commandDecision, commandRequest, dangerousCommand, ruleDecision} from './pi-context/command-policy.mjs';
-import {evidenceUnchanged,isFullAccess,reviewFailureCode,serviceAllowed,sensitiveReviewInput} from './pi_permission_review.mjs';
+import {evidenceUnchanged,installedEvidence,isFullAccess,reviewFailureCode,serviceAllowed,sensitiveReviewInput} from './pi_permission_review.mjs';
 import {readFileSync,mkdirSync,writeFileSync,existsSync,realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import path from 'node:path';
@@ -245,7 +245,8 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
             (verdict.requiresApproval !== undefined &&
              (typeof verdict.requiresApproval !== 'boolean' || (verdict.requiresApproval && verdict.allowed))))
           throw new Error('Invalid automatic review result');
-        evidence = verdict.evidence.map(file => ({path:file.path,sha256:file.sha256}));
+        evidence = verdict.evidence.map(({path,sha256,installation}) =>
+          installation ? {path,sha256,installation} : {path,sha256});
       } catch (error) {
         const code = reviewFailureCode(error);
         if (stopped() || code === 'cancelled') return stale;
@@ -306,7 +307,7 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
   }
 
   // Installed tools use one decision for the verified source and exact input.
-  async function authorizeExtension(event,ctx,source,valid) {
+  async function authorizeExtension(event,ctx,source,valid,installation) {
     const policy = getPolicy();
     const target = event.toolName;
     const input = JSON.stringify(event.input ?? {});
@@ -314,9 +315,10 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     if (!canRequestExtension(policy,target) || !valid() || input.length > 16000 ||
         sensitiveReviewInput(event.input) || (manual && ctx.hasUI === false))
       return {block:true,reason:'Cannot obtain permission for this installed extension.'};
+    const entryEvidence = policy.approval === 'auto-review' ? installedEvidence(source,installation) : undefined;
     return authorizeService(event,ctx,{
-      policy,valid,
-      service:{kind:'installed-extension',target,source},
+      policy,valid,entryEvidence,installation,
+      service:{kind:'installed-extension',target,source,sha256:entryEvidence?.sha256},
       reason:'Allow this installed Pi extension to run once outside the file and shell sandbox?',
       details:target + '\n' + source + '\n' + input
     });
@@ -338,6 +340,8 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
     if (request.service.kind !== 'installed-extension' || !isFullAccess(current)) {
       const decision = await decide(event,ctx,request,unchanged);
       if (decision.block) return decision;
+      if (request.entryEvidence && !evidenceUnchanged([{...request.entryEvidence,installation:request.installation}],current))
+        return {block:true,reason:'The installed extension changed during review. Nothing was executed.'};
     }
     if (interrupted || !unchanged() || ctx.signal?.aborted) return {block:true,reason:'The service request changed or was cancelled.'};
   }

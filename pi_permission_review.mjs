@@ -1,8 +1,8 @@
 // Provider-neutral review of one exact command. Evidence never grants authority.
-import {realpathSync} from 'node:fs';
+import {closeSync, constants, fstatSync, openSync, readSync, realpathSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import path from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {usageMeter} from './pi-context/usage.mjs';
 
 export {usageMeter};
@@ -25,9 +25,46 @@ function source(pathname,policy){
   if(typeof value.path!=='string' || typeof value.text!=='string' || Buffer.byteLength(value.text,'utf8')>SOURCE_LIMIT || !/^[a-f0-9]{64}$/.test(value.sha256))throw failure('source_unavailable');
   return value;
 }
-export function evidenceUnchanged(files,policy){
-  if(!Array.isArray(files) || files.length>1)return false;
-  try{return files.every(file=>typeof file?.path==='string' && /^[a-f0-9]{64}$/.test(file.sha256) && source(file.path,policy).sha256===file.sha256);}catch{return false;}
+// The engine supplies the registered extension entry point. Never take a
+// filename from a tool argument, follow imports or expose package settings.
+export function installedEvidence(entry,agentDir) {
+  if (!agentDir || !path.isAbsolute(entry || '')) return;
+  try {
+    const file = realpathSync(entry);
+    if (!/\.(?:[cm]?[jt]s)$/i.test(file)) return;
+    const installed = ['extensions','npm','git'].some(folder => {
+      try {
+        const base = realpathSync(path.join(agentDir,folder));
+        return file.startsWith(base + path.sep);
+      } catch {return false;}
+    });
+    if (!installed) return;
+    const fd = openSync(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 ||
+          stat.mode & 0o022 || stat.size > SOURCE_LIMIT) return;
+      const data = Buffer.alloc(stat.size+1);
+      if (readSync(fd,data,0,data.length,0) !== stat.size) return;
+      const bytes = data.subarray(0,stat.size);
+      const text = bytes.toString('utf8');
+      if (text.includes('\0') || sensitiveReviewInput(text) ||
+          /\b(?:password|secret|token|api[_-]?key|authorization|cookie)\b["']?\s*[:=]\s*["'`]/i.test(text)) return;
+      return {path:file,text,sha256:createHash('sha256').update(bytes).digest('hex')};
+    } finally {closeSync(fd);}
+  } catch {return;}
+}
+
+export function evidenceUnchanged(files,policy) {
+  if (!Array.isArray(files) || files.length>1) return false;
+  try {
+    return files.every(file => {
+      if (typeof file?.path !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256)) return false;
+      if (file.installation)
+        return installedEvidence(file.path,file.installation)?.sha256 === file.sha256;
+      return source(file.path,policy).sha256 === file.sha256;
+    });
+  } catch {return false;}
 }
 function entryScript(command){
   // No shell evaluation, substitutions, environment expansion or recursive reads.
@@ -128,7 +165,11 @@ export function reviewEvidence(event,ctx,request){
     throw failure('sensitive_input','Review input contains protected data.');
   const command = event.toolName === 'bash' ? event.input?.command :
     event.toolName === 'exec_command' ? event.input?.cmd : event.input?.then_run?.command;
-  const script=entryScript(command),files=script?[source(script,request.policy)]:[];
+  const extension = request.service?.kind === 'installed-extension';
+  const script = extension ? null : entryScript(command);
+  const files = script ? [source(script,request.policy)] : [];
+  if (extension && request.entryEvidence)
+    files.push({...request.entryEvidence,installation:request.installation});
   if (files.some(file=>sensitiveReviewInput(file.text))) throw failure('sensitive_input');
   const context=userContext(ctx);
   const payload={tool:event.toolName,input:event.input,reason:request.reason,
@@ -146,10 +187,13 @@ export function reviewEvidence(event,ctx,request){
     recentUserRequests:context.messages,
     userContextCoverage:{total:context.total,omitted:context.omitted,partial:context.partial},
     sourceEvidence:files.map(f=>({path:path.relative(realpathSync(request.policy.cwd),f.path),sha256:f.sha256,text:f.text})),
-    evidenceLimit:'Only a recognized workspace entry script is inspected. Dependencies and runtime data are not inspected. Context may be partial. Missing evidence is not authorization.'};
+    evidenceLimit:extension ?
+      (files.length ? 'Only the registered extension entry is included. Imported modules and runtime data are not inspected.' :
+        'No readable non-sensitive extension entry is available. Do not infer permissions from the tool name.') :
+      'Only a recognized workspace entry script is inspected. Dependencies and runtime data are not inspected. Context may be partial. Missing evidence is not authorization.'};
   const text=JSON.stringify(payload);
   if(Buffer.byteLength(text,'utf8')>REVIEW_LIMIT)throw failure('input_limit','Review evidence exceeds the bound');
-  return {text,files:files.map(({path,sha256})=>({path,sha256}))};
+  return {text,files:files.map(({path,sha256,installation})=>installation ? {path,sha256,installation} : {path,sha256})};
 }
 export function parseReview(output){
   if(typeof output!=='string' || output.length>2048)throw new Error('Invalid permission review');
