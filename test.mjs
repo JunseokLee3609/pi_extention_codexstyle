@@ -171,6 +171,12 @@ test('standalone Pi tools share the sandbox, command ownership and public search
   assert.equal(dialogs,1);
   confirm = false;
   dialogs = 0;
+  verdict = 'ask';
+  const skipped = await tool('exec_command',{...request,cmd:'touch pending-photo'},true);
+  assert.match(skipped.text,/fixture decision.*continue independent authorized work/);
+  assert.equal(existsSync(path.join(cwd,'pending-photo')),false);
+  assert.equal(dialogs,0);
+  await tool('bash',{command:'test -f inside'});
   verdict = 'allow';
   const start = await tool('exec_command',{...request,cmd:'read line; echo "got $line"',yield_time_ms:80});
   const session_id = start.details.session_id;

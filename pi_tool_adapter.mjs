@@ -229,10 +229,8 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
       if (!evidenceUnchanged(prior.evidence,policy)) return stale;
     }
     if (pendingOrDeclined.has(decisionKey)) return duplicate;
-    let evidence = [];
-    let title = reason;
-    let fallback = '';
     if (automatic) {
+      let evidence;
       // Reserve the action before contacting the reviewer. An overlapping
       // invocation cannot reuse or spend another tool call's decision.
       pendingOrDeclined.add(decisionKey);
@@ -260,55 +258,47 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
       if (stopped()) return stale;
       const status = verdict.requiresApproval ? 'ask' : verdict.allowed ? 'allow' : 'block';
       event.webPermissionReview = {status,reason:verdict.reason};
+      // Only explicit blocks count toward the turn's denial limit.
       recordReview(status,ctx);
-      if (retry && status === 'ask') {
-        pendingOrDeclined.add(decisionKey);
+      if (verdict.allowed) return {evidence};
+
+      pendingOrDeclined.add(decisionKey);
+      if (retry && status === 'ask')
         return {block:true,reason:'The reviewer still needs more information. Nothing was executed. '+verdict.reason+skip};
+      if ((!prior || retry) &&
+          ctx.sessionManager?.getSessionId?.() && policy.scope !== 'study' &&
+          details.length <= 16000 && JSON.stringify(input).length <= 4000) {
+        const display = Object.freeze({id:randomUUID(), command:details,
+          reason:verdict.reason, cwd:policy.cwd});
+        if (denials.size >= 10) denials.delete(denials.keys().next().value);
+        denials.set(display.id,{key:identity,owner,display,evidence});
+        showDenial?.(ctx,display);
       }
-      if (status === 'block') {
-        pendingOrDeclined.add(decisionKey);
-        if ((!prior || retry) &&
-            ctx.sessionManager?.getSessionId?.() && policy.scope !== 'study' &&
-            details.length <= 16000 && JSON.stringify(input).length <= 4000) {
-          const display = Object.freeze({id:randomUUID(), command:details,
-            reason:verdict.reason, cwd:policy.cwd});
-          if (denials.size >= 10) denials.delete(denials.keys().next().value);
-          denials.set(display.id,{key:identity,owner,display,evidence});
-          showDenial?.(ctx,display);
-        }
-        return {block:true,reason:'Automatic review denied this tool call. '+verdict.reason+' It was not approved; nothing was executed.'+skip};
-      }
-      if (status === 'allow') return {evidence};
-      if (status === 'ask') {
-        fallback = 'Automatic review requested human approval; it was declined or cancelled. ';
-        title = 'Automatic review requests your approval. '+verdict.reason+'\n'+reason;
-      }
-    } else {
-      event.webPermissionReview = {status:'manual',reason:policy.approval};
+      return {block:true,reason:'Automatic review denied this tool call. '+verdict.reason+' It was not approved; nothing was executed.'+skip};
     }
-    if (stopped()) return stale;
-    if (!evidenceUnchanged(evidence,policy)) return {block:true,reason:'Reviewed script changed during approval; nothing was executed.'};
+
+    event.webPermissionReview = {status:'manual',reason:policy.approval};
     pendingOrDeclined.add(decisionKey);
     if (ctx.hasUI === false) return {block:true,reason:'User approval is required but no interactive session is available.'};
     let accepted, remember = false;
     try {
       if (sessionKey && typeof ctx.ui.select === 'function') {
         const choices = ['Allow once', 'Allow this session', 'Decline'];
-        const reply = await ctx.ui.select(title + '\n' + details, choices);
+        const reply = await ctx.ui.select(reason + '\n' + details, choices);
         remember = reply === choices[1];
         accepted = remember || reply === choices[0];
       } else {
-        accepted = await ctx.ui.confirm(title,details);
+        accepted = await ctx.ui.confirm(reason,details);
       }
     } catch {
-      return {block:true,reason:fallback+'Approval did not complete; nothing was executed.'};
+      return {block:true,reason:'Approval did not complete; nothing was executed.'};
     }
     if (stopped()) return stale;
-    if (accepted !== true) return {block:true,reason:fallback+'This tool call was not approved; nothing was executed.'+(automatic ? skip : '')};
+    if (accepted !== true) return {block:true,reason:'This tool call was not approved; nothing was executed.'};
     if (remember && sessionKey && approvalOwner === owner && sessionApprovals.size < 256)
       sessionApprovals.add(sessionKey);
     pendingOrDeclined.delete(decisionKey);
-    return {evidence};
+    return {evidence:[]};
   }
 
   function canRequestExtension(policy,name) {
@@ -316,7 +306,6 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
   }
 
   // Installed tools use one decision for the verified source and exact input.
-  // Manual mode and an explicit reviewer "ask" both use the native prompt.
   async function authorizeExtension(event,ctx,source,valid) {
     const policy = getPolicy();
     const target = event.toolName;
