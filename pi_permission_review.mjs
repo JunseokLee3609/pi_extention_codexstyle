@@ -11,19 +11,20 @@ export const REVIEW_LIMIT=64*1024, SOURCE_LIMIT=32*1024;
 const FAILURE_CODES=new Set(['unavailable','source_unavailable','input_limit','reasoning_unavailable','provider_error','timeout','cancelled','response_limit','invalid_response','sensitive_input']);
 export function reviewFailureCode(error){return FAILURE_CODES.has(error?.reviewCode)?error.reviewCode:'unavailable';}
 function failure(code,message='Permission review unavailable'){return Object.assign(new Error(message),{reviewCode:code});}
-function source(pathname,policy){
+function source(pathname,policy,direct=false){
   // Reuse the isolated helper's permission checks and descriptor-relative,
   // no-follow traversal, rather than opening untrusted paths in the Pi process.
   const helper = policy.runtime?.helper ?? process.env.WWW_PI_HELPER;
   const python = policy.runtime?.python ?? process.env.WWW_PI_PYTHON;
   if(!helper || !python)throw failure('source_unavailable');
   const result=spawnSync(python,['-I',helper,'--review-source'],{
-    input:JSON.stringify({policy,path:pathname}),encoding:'utf8',timeout:2000,maxBuffer:4*REVIEW_LIMIT,
+    input:JSON.stringify({policy,path:pathname,direct}),encoding:'utf8',timeout:2000,maxBuffer:4*REVIEW_LIMIT,
     env:{PATH:process.env.PATH,HOME:process.env.HOME,USER:process.env.USER,LANG:process.env.LANG||'en_US.UTF-8'}});
   if(result.error || result.status!==0)throw failure('source_unavailable');
   const value=JSON.parse(result.stdout);
+  if (direct && value === null) return null;
   if(typeof value.path!=='string' || typeof value.text!=='string' || Buffer.byteLength(value.text,'utf8')>SOURCE_LIMIT || !/^[a-f0-9]{64}$/.test(value.sha256))throw failure('source_unavailable');
-  return value;
+  return direct ? {...value,direct:true} : value;
 }
 // The engine supplies the registered extension entry point. Never take a
 // filename from a tool argument, follow imports or expose package settings.
@@ -62,7 +63,7 @@ export function evidenceUnchanged(files,policy) {
       if (typeof file?.path !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256)) return false;
       if (file.installation)
         return installedEvidence(file.path,file.installation)?.sha256 === file.sha256;
-      return source(file.path,policy).sha256 === file.sha256;
+      return source(file.path,policy,file.direct)?.sha256 === file.sha256;
     });
   } catch {return false;}
 }
@@ -72,13 +73,18 @@ function entryScript(command){
   const tokens=command.match(/"[^"\n]*"|'[^'\n]*'|[^\s"']+/g)||[];
   if(tokens.join(' ').replace(/\s+/g,' ')!==command.trim().replace(/\s+/g,' '))return null;
   const argv=tokens.map(t=>/^['"]/.test(t)?t.slice(1,-1):t);
-  const binary=path.basename(argv.shift()||'');
-  if(!/^(?:python(?:\d+(?:\.\d+)?)?|node|bash|sh)$/.test(binary))return null;
+  const program = argv.shift() || '';
+  const binary = path.basename(program);
+  if (!/^(?:python(?:\d+(?:\.\d+)?)?|node|bash|sh)$/.test(binary)) {
+    if (!program.startsWith('./') && !path.isAbsolute(program)) return null;
+    if (program.split('/').includes('..') || /[*?[\]{}]/.test(program)) return null;
+    return {path:program,direct:true};
+  }
   const flags=/^python/.test(binary)?new Set(['-B','-I','-u','-s','-S','-E']):new Set();
   while(flags.has(argv[0]))argv.shift();
   const script=argv[0];
   if(!script || script.startsWith('-'))return null;
-  return /\.(?:py|js|mjs|cjs|sh)$/.test(script)?script:null;
+  return /\.(?:py|js|mjs|cjs|sh)$/.test(script) ? {path:script} : null;
 }
 // Reject credential-bearing tool requests before even constructing a model
 // request. A service account, auth header or cookie belongs to its provider.
@@ -167,7 +173,8 @@ export function reviewEvidence(event,ctx,request){
     event.toolName === 'exec_command' ? event.input?.cmd : event.input?.then_run?.command;
   const extension = request.service?.kind === 'installed-extension';
   const script = extension ? null : entryScript(command);
-  const files = script ? [source(script,request.policy)] : [];
+  const entry = script && source(script.path,request.policy,script.direct);
+  const files = entry ? [entry] : [];
   if (extension && request.entryEvidence)
     files.push({...request.entryEvidence,installation:request.installation});
   if (files.some(file=>sensitiveReviewInput(file.text))) throw failure('sensitive_input');
@@ -187,13 +194,15 @@ export function reviewEvidence(event,ctx,request){
     recentUserRequests:context.messages,
     userContextCoverage:{total:context.total,omitted:context.omitted,partial:context.partial},
     sourceEvidence:files.map(f=>({path:path.relative(realpathSync(request.policy.cwd),f.path),sha256:f.sha256,text:f.text})),
-    evidenceLimit:extension ?
+    evidenceLimit:entry?.direct ? {directExecutableOnly:true,dependenciesInspected:false,runtimeDataInspected:false} : extension ?
       (files.length ? 'Only the registered extension entry is included. Imported modules and runtime data are not inspected.' :
         'No readable non-sensitive extension entry is available. Do not infer permissions from the tool name.') :
       'Only a recognized workspace entry script is inspected. Dependencies and runtime data are not inspected. Context may be partial. Missing evidence is not authorization.'};
   const text=JSON.stringify(payload);
   if(Buffer.byteLength(text,'utf8')>REVIEW_LIMIT)throw failure('input_limit','Review evidence exceeds the bound');
-  return {text,files:files.map(({path,sha256,installation})=>installation ? {path,sha256,installation} : {path,sha256})};
+  return {text,files:files.map(({path,sha256,installation,direct}) => ({
+    path,sha256,...(installation ? {installation} : {}),...(direct ? {direct:true} : {})
+  }))};
 }
 export function parseReview(output){
   if(typeof output!=='string' || output.length>2048)throw new Error('Invalid permission review');

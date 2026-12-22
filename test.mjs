@@ -487,3 +487,43 @@ test('subagent ownership follows Pi persistence and child permissions stay bound
     shutdown();
     assert.equal(registrations.has('parent'),false);
   });
+
+test('direct script review uses the invoked path, never grants by name and checks content again',async t => {
+  const {reviewEvidence,evidenceUnchanged} = await import('./pi_permission_review.mjs');
+  const root = realpathSync(await mkdtemp(path.join(tmpdir(),'pi-review-')));
+  const home = path.join(root,'home');
+  const alias = path.join(root,'old-home');
+  const bin = path.join(home,'.local','bin');
+  const workspace = path.join(root,'workspace');
+  const previous = process.env.HOME;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    await rm(root,{recursive:true,force:true});
+  });
+  process.env.HOME = home;
+  await mkdir(bin,{recursive:true,mode:0o700});
+  await symlink(home,alias);
+  await mkdir(workspace);
+  const script = path.join(alias,'.local','bin','report');
+  const code = '#!/bin/sh\nexit 5\n';
+  await writeFile(script,code,{mode:0o700});
+  const policy = {cwd:workspace,mode:'workspace-write',approval:'auto-review',
+    runtime:{python:'/usr/bin/python3',helper:path.join(import.meta.dirname,'pi_tools.py')}};
+  const inspect = command => reviewEvidence({toolName:'bash',input:{command}}, {}, {policy});
+  const evidence = inspect('"'+script+'" task');
+  assert.equal(JSON.parse(evidence.text).sourceEvidence[0].text,code);
+  assert.equal(evidence.files[0].path,script);
+  assert.ok(evidenceUnchanged(evidence.files,policy));
+  await writeFile(script,code+'exit 1\n');
+  assert.equal(evidenceUnchanged(evidence.files,policy),false);
+  const outside = path.join(home,'unknown');
+  await writeFile(outside,code,{mode:0o700});
+  await symlink(outside,path.join(bin,'linked'));
+  for (const file of [outside,path.join(bin,'linked')]) {
+    assert.deepEqual(inspect('"'+file+'"').files,[]);
+  }
+  assert.deepEqual(inspect('"'+script+'" && echo next').files,[]);
+  await writeFile(script,code+'password=demo\n');
+  assert.throws(() => inspect('"'+script+'"'),err => err.reviewCode === 'sensitive_input');
+});

@@ -245,8 +245,9 @@ export function createCommandPermissions(getPolicy, review, {rules, hostOperatio
             (verdict.requiresApproval !== undefined &&
              (typeof verdict.requiresApproval !== 'boolean' || (verdict.requiresApproval && verdict.allowed))))
           throw new Error('Invalid automatic review result');
-        evidence = verdict.evidence.map(({path,sha256,installation}) =>
-          installation ? {path,sha256,installation} : {path,sha256});
+        evidence = verdict.evidence.map(({path,sha256,installation,direct}) => ({
+          path,sha256,...(installation ? {installation} : {}),...(direct ? {direct:true} : {})
+        }));
       } catch (error) {
         const code = reviewFailureCode(error);
         if (stopped() || code === 'cancelled') return stale;

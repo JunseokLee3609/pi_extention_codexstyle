@@ -138,16 +138,32 @@ def open_file(path, flags, create_parents=False):
         os.close(directory)
 
 
-def review_source(policy, pathname):
-    """Read bounded workspace code for review, never execute it or follow aliases."""
+def review_source(policy, pathname, *, direct=False):
     root = Path(policy['cwd']).resolve()
     target = Path(os.path.abspath(os.path.join(str(root), pathname)))
     resolved = permitted(str(target), policy)
-    if resolved != target or not resolved.is_relative_to(root):
+    workspace_entry = resolved == target and resolved.is_relative_to(root)
+    if direct:
+        if not workspace_entry:
+            # A legacy home alias may resolve to the same user's real bin.
+            # Never follow a symlink for the executable or inspect arbitrary PATH entries.
+            user_bin = Path.home().resolve() / '.local' / 'bin'
+            if resolved != user_bin / target.name or target.parent.resolve() != user_bin:
+                return None
+            folder = user_bin.stat()
+            if folder.st_uid != os.getuid() or folder.st_mode & 0o022:
+                return None
+        if not resolved.is_file():
+            return None
+    elif not workspace_entry:
         raise PermissionError('Review source must be an unaliased workspace file')
     fd = open_file(resolved, os.O_RDONLY)
     try:
         before = os.fstat(fd)
+        if direct and (before.st_uid != os.getuid() or not before.st_mode & stat.S_IXUSR
+                       or before.st_mode & 0o022 or before.st_nlink != 1
+                       or before.st_size > 32768 or not stat.S_ISREG(before.st_mode)):
+            return None
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > 32768:
             raise ValueError('Review source must be a bounded regular file')
         chunks = []; count = 0
@@ -158,9 +174,11 @@ def review_source(policy, pathname):
         data = b''.join(chunks); after = os.fstat(fd)
         if count > 32768 or after.st_nlink != 1 or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns or count != after.st_size:
             raise ValueError('Review source changed while reading')
+        if direct and not data.startswith(b'#!'):
+            return None
         text = data.decode('utf-8')
         if '\0' in text: raise ValueError('Review source is not text')
-        return dict(path=str(resolved), sha256=hashlib.sha256(data).hexdigest(), text=text)
+        return dict(path=str(target), sha256=hashlib.sha256(data).hexdigest(), text=text)
     finally:
         os.close(fd)
 
@@ -1056,7 +1074,8 @@ if __name__ == '__main__':
             raise ValueError('Tool request too large')
         if sys.argv[1:] == ['--review-source']:
             request = json.loads(raw)
-            print(json.dumps(review_source(request['policy'], request['path'])), flush=True)
+            evidence = review_source(request['policy'], request['path'], direct=request.get('direct') is True)
+            print(json.dumps(evidence), flush=True)
             sys.exit(0)
         def update(value):
             print(json.dumps(dict(update=value)),flush=True)
