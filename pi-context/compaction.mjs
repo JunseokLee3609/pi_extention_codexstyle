@@ -5,7 +5,6 @@ import {isDeepStrictEqual} from 'node:util';
 import {usageMeter} from './usage.mjs';
 
 const MAX_CHECKPOINT_BYTES = 2 * 1024 * 1024;
-const TIMEOUT_MS = 120_000;
 const marker = 'Pi · Codex V2 · ';
 
 function compatible(model) {
@@ -25,15 +24,19 @@ function prefixRequest(payload, model, turn = '') {
 
   // Pi 1.10 already puts the system text first. Move only the exact suffix
   // supplied by the viewer, preserving the SDK's message shape and metadata.
-  const head = payload.input[0];
+  // The SDK can declare tools before its first developer text.
+  const index = payload.input.findIndex(item => item?.type !== 'additional_tools');
+  const head = payload.input[index];
   if (payload.instructions == null && head?.role === 'developer' && typeof head.content === 'string') {
     if (!turn || !head.content.endsWith('\n\n' + turn)) return payload;
     const content = head.content.slice(0, -turn.length - 2);
     if (!content.trim()) return payload;
-    return {...payload, instructions:turn, input:[{...head, content}, ...payload.input.slice(1)]};
+    const input = payload.input.slice();
+    input[index] = {...head, content};
+    return {...payload, instructions:turn, input};
   }
   if (typeof payload.instructions !== 'string' || !payload.instructions.trim()) return payload;
-  if (payload.input[0]?.role === 'developer' &&
+  if (head?.role === 'developer' &&
       (payload.instructions === defaultInstructions || payload.instructions === turn)) return payload;
   // Only split a suffix the viewer itself supplied. Never parse markers from
   // project instructions, model output or the user's question.
@@ -248,7 +251,10 @@ async function compact(event, ctx, sdk, effort, cache) {
   const {model, modelRegistry} = ctx;
   const {branchEntries, preparation, signal} = event;
   const projection = sdk.buildSessionProjection(branchEntries);
-  const messages = projection.messages.filter(m => m.role !== 'system');
+  // Pi 1.10 projects the original developer prompt and tool changes in order.
+  // Use that same transcript for inference, including after checkpoint restore.
+  const messages = projection.messages;
+  const hasSystem = messages[0]?.role === 'system';
   if (!messages.length || !messages.some(m => m.role === 'assistant')) return;
   const prior = restore(messages, branchEntries, model, sdk.convertToLlm);
   const users = [...(prior?.users || [])];
@@ -258,7 +264,7 @@ async function compact(event, ctx, sdk, effort, cache) {
     const {message, id} = sourceEntry;
     if (message.role === 'user') {
       // A replaced user message must never reappear from the original entry.
-      if (visible[0] !== message) return;
+      if (visible[0] !== message) return {failure:'replaced_user'};
       users.push(id);
     } else if (message.role === 'assistant' && visible[0] === message) {
       answerIds.push(id);
@@ -266,23 +272,22 @@ async function compact(event, ctx, sdk, effort, cache) {
   }
   const session = ctx.sessionManager?.getSessionId?.();
   const reuse = session && cache?.session === session && cache.model === model.id;
-  // Pi resets its effective prompt between runs. Reuse only the fixed
-  // prefix from this run if the SDK base prompt has not changed.
-  const current = ctx.getSystemPrompt();
-  const prompt = reuse && cache.fixed && current === cache.base ? cache.fixed : current;
   const goal = sdk.getTurnInstructions?.();
-  const activeGoal = goal && prompt?.endsWith('\n\n' + goal) ? goal : '';
-  const systemPrompt = [prompt, event.customInstructions].filter(Boolean).join('\n\n');
-  const turn = [activeGoal, event.customInstructions].filter(Boolean).join('\n\n');
   const history = prior?.expanded || messages;
   const projected = reuse && cache.references
     ? history.map(message => reusePackedOutput(message, cache.references, sdk.canRecall, ctx))
     : history;
   const reduced = compactRepeatedReads(projected);
-  const context = {systemPrompt, messages:sdk.convertToLlm(reduced), tools:[]};
+  const context = {messages:sdk.convertToLlm(reduced)};
+  if (!hasSystem) {
+    // Older sessions carry the prompt outside the transcript.
+    const current = ctx.getSystemPrompt();
+    context.systemPrompt = reuse && cache.fixed && current === cache.base ? cache.fixed : current;
+    context.tools = [];
+  }
   let completed, sent = false;
   const options = {
-    signal:AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+    signal,
     reasoning:effort, transport:'sse', maxRetries:0,
     ...(reuse ? {sessionId:session} : {cacheRetention:'none'}),
     onPayload(payload) {
@@ -291,10 +296,14 @@ async function compact(event, ctx, sdk, effort, cache) {
       const ready = withCheckpoint(payload, prior);
       if (prior && ready === payload) throw new Error('Previous compaction unavailable');
       sent = true;
-      const request = prefixRequest(ready, model, turn);
-      const tools = reuse && cache.tools;
+      const request = prefixRequest(ready, model, goal);
+      // Keep compaction-only instructions out of the shared input prefix.
+      const instructions = [request.instructions, event.customInstructions].filter(Boolean).join('\n\n');
+      const inline = request.input.some(item => item?.type === 'additional_tools');
+      const tools = !inline && reuse && cache.tools;
       const local = tools?.length && tools.every(t => t.type === 'function' || t.type === 'custom');
-      return {...request, ...(local ? {tools, tool_choice:'none'} : {}),
+      return {...request, ...(instructions ? {instructions} : {}),
+        ...(local ? {tools} : {}), ...(inline || local || request.tools?.length ? {tool_choice:'none'} : {}),
         input:[...request.input, {type:'compaction_trigger'}]};
     },
     onProviderStreamEvent(event) {
@@ -302,12 +311,16 @@ async function compact(event, ctx, sdk, effort, cache) {
     }
   };
   const result = await modelRegistry.streamSimple(model, context, options).result();
-  const complete = sent && !signal.aborted && !options.signal.aborted && result.stopReason === 'stop' &&
+  const complete = sent && !signal.aborted && result.stopReason === 'stop' &&
     (!completed?.status || completed.status === 'completed') && completed?.output?.length === 1;
   const item = complete && checkpoint(completed.output[0]);
   // A rejected response can still have usage. The native fallback records
   // only its own inference, so retain the first receipt separately.
-  if (!item) return {rejected:usageMeter(model, result.usage)};
+  if (!item) {
+    const failure = result.stopReason === 'error' ? 'provider_error' :
+      result.stopReason === 'aborted' ? 'provider_aborted' : 'invalid_checkpoint';
+    return {failure, rejected:usageMeter(model, result.usage)};
+  }
 
   // Pi writes a self-retaining entry for null. All inputs have already been
   // processed; retaining Pi's ordinary tail here would replay tools twice.
@@ -361,11 +374,11 @@ export function registerViewerCompaction(pi, sdk) {
     const ready = withCheckpoint(payload, current);
     const request = prefixRequest(ready, model, sdk.getTurnInstructions?.());
     // Only the fixed settings and short archive references carry forward.
-    const head = request.input?.[0];
+    const head = request.input?.find?.(item => item?.type !== 'additional_tools');
     const fixed = head?.role === 'developer' && typeof head.content === 'string' &&
         (request !== ready || ready.instructions == null)
       ? head.content
-      : request !== ready ? head.content[0].text : undefined;
+      : request !== ready ? head?.content?.[0]?.text : undefined;
     cache = session && payload.prompt_cache_key === session
       ? {session, model:model.id, base, fixed,
           references:sdk.canRecall ? packedOutputs(request.input) : undefined,
@@ -376,13 +389,18 @@ export function registerViewerCompaction(pi, sdk) {
   pi.on('session_before_compact', async (event, ctx) => {
     if (event.signal.aborted) return {cancel:true};
     if (!compatible(ctx.model) || !ctx.modelRegistry?.streamSimple) return;
+    const started = Date.now();
+    let outcome;
     try {
-      const outcome = await compact(event, ctx, sdk, pi.getThinkingLevel(), cache);
-      if (outcome?.rejected) pi.appendEntry('web_compaction_usage', outcome.rejected);
-      if (event.signal.aborted) return {cancel:true};
-      if (outcome?.compaction) return outcome;
-    } catch {
-      if (event.signal.aborted) return {cancel:true};
+      outcome = await compact(event, ctx, sdk, pi.getThinkingLevel(), cache);
+    } catch (error) {
+      outcome = {failure:error?.name === 'TimeoutError' ? 'provider_timeout' : 'request_error'};
+    }
+    if (event.signal.aborted) return {cancel:true};
+    if (outcome?.compaction) return outcome;
+    if (outcome?.rejected) pi.appendEntry?.('web_compaction_usage', outcome.rejected);
+    if (outcome?.failure) {
+      pi.appendEntry?.('web_compaction_failure', {reason:outcome.failure, elapsedMs:Date.now() - started});
     }
     // Undefined delegates once to Pi's normal summarizer. Do not expose raw
     // provider errors or retry a submitted prompt.

@@ -8,6 +8,7 @@ import {createRequire, syncBuiltinESMExports} from 'node:module';
 import {EventEmitter} from 'node:events';
 import https from 'node:https';
 import {Readable} from 'node:stream';
+import {registerViewerCompaction} from './pi-context/compaction.mjs';
 
 const pi = path.join(homedir(), '.local/bin/pi');
 const root = process.env.PIROOT || (existsSync(pi) ? path.resolve(realpathSync(pi), '../../..') : '');
@@ -526,4 +527,69 @@ test('direct script review uses the invoked path, never grants by name and check
   assert.deepEqual(inspect('"'+script+'" && echo next').files,[]);
   await writeFile(script,code+'password=demo\n');
   assert.throws(() => inspect('"'+script+'"'),err => err.reviewCode === 'sensitive_input');
+});
+
+test('V2 keeps native tools and developer messages in place and only uses the Pi cancellation signal', async () => {
+  const model = {id:'gpt-6.3-astra', provider:'openai-codex', api:'openai-codex-responses',
+    baseUrl:'https://chatgpt.com/backend-api'};
+  const goal = 'Goal for this turn';
+  const tools = [{name:'read', type:'function'}];
+  const messages = [
+    {role:'system', content:'Project rules\n\n' + goal, toolsAdded:tools},
+    {role:'user', content:'Question'},
+    {role:'system', content:'Update', toolsAdded:[{name:'list', type:'function'}]},
+    {role:'assistant', content:'Answer'}
+  ];
+  const payload = rows => ({model:model.id, prompt_cache_key:'one',
+    input:rows.flatMap(m => m.role === 'system'
+      ? [{type:'additional_tools', role:'developer', tools:m.toolsAdded}, {role:'developer', content:m.content}]
+      : [m])});
+  const hooks = {}, records = [];
+  registerViewerCompaction({
+    on:(name,fn)=>{hooks[name]=fn;}, getThinkingLevel:()=>'medium',
+    appendEntry:(key,data)=>records.push({key,data})
+  }, {
+    getTurnInstructions:()=>goal, convertToLlm:rows=>rows,
+    buildSessionProjection:()=>({messages, entries:[]})
+  });
+  const ctx = {model, sessionManager:{getSessionId:()=>'one'}};
+  const controller = new AbortController();
+  const event = {signal:controller.signal, branchEntries:[], preparation:{tokensBefore:300},
+    customInstructions:'Keep the conclusions'};
+  const normal = hooks.before_provider_request({payload:payload(messages)},ctx);
+  assert.equal(normal.input[1].content,'Project rules');
+  let request, sent, calls = 0;
+  ctx.modelRegistry = {streamSimple(_model, context, options) {
+    calls++;
+    sent = options;
+    request = options.onPayload(payload(context.messages));
+    options.onProviderStreamEvent({type:'response.completed', response:{status:'completed',
+      output:[{type:'compaction', encrypted_content:'sealed'}]}});
+    return {result:async()=>({stopReason:'stop'})};
+  }};
+  const result = await hooks.session_before_compact(event,ctx);
+  assert.equal(sent.signal, controller.signal);
+  assert.equal(sent.sessionId,'one');
+  assert.equal(sent.maxRetries,0);
+  assert.deepEqual(request.input,[...normal.input,{type:'compaction_trigger'}]);
+  assert.equal(request.tools,undefined);
+  assert.equal(request.tool_choice,'none');
+  assert.equal(request.instructions, goal + '\n\n' + event.customInstructions);
+  assert.equal(result.compaction.details.webV2.item.encrypted_content,'sealed');
+  assert.equal(calls,1);
+  assert.deepEqual(records,[]);
+
+  ctx.modelRegistry.streamSimple = () => {throw new Error('sensitive provider data');};
+  assert.equal(await hooks.session_before_compact(event,ctx),undefined);
+  assert.equal(records.length,1);
+  assert.equal(records[0].key,'web_compaction_failure');
+  assert.equal(records[0].data.reason,'request_error');
+  assert.deepEqual(Object.keys(records[0].data).sort(),['elapsedMs','reason']);
+
+  ctx.modelRegistry.streamSimple = () => ({result:async()=>{
+    controller.abort();
+    return {stopReason:'aborted'};
+  }});
+  assert.deepEqual(await hooks.session_before_compact(event,ctx),{cancel:true});
+  assert.equal(records.length,1);
 });
