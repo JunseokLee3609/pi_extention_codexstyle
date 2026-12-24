@@ -593,3 +593,40 @@ test('V2 keeps native tools and developer messages in place and only uses the Pi
   assert.deepEqual(await hooks.session_before_compact(event,ctx),{cancel:true});
   assert.equal(records.length,1);
 });
+
+test('V2 reuses the exact SoL-Pi reference for a custom Codemode output', async () => {
+  const {createObservation, placeholderFor} = await import(
+    './vendor/sol-pi/src/sol-pi/extensions/observation-pack/observation.ts');
+  const model = {id:'gpt-6.3-astra', provider:'openai-codex', api:'openai-codex-responses',
+    baseUrl:'https://chatgpt.com/backend-api'};
+  const original = 'long result\n'.repeat(1500);
+  const result = {role:'toolResult', toolName:'pi_codemode', toolCallId:'call_test|fc_test',
+    content:[{type:'text', text:original}]};
+  const observation = createObservation(result, 'fixture');
+  const reference = placeholderFor(observation);
+  const hooks = {};
+  const messages = [{role:'system', content:'Rules'}, {role:'assistant', content:'Check'}, result];
+  registerViewerCompaction({
+    on:(name, handler) => { hooks[name] = handler; }, getThinkingLevel:() => 'medium'
+  }, {
+    buildSessionProjection:() => ({messages, entries:[]}), convertToLlm:rows => rows,
+    canRecall:(_ctx, id) => id === observation.id
+  });
+  let output;
+  const ctx = {model, sessionManager:{getSessionId:() => 'one'},
+    modelRegistry:{streamSimple(_model, context, options) {
+      output = context.messages.at(-1).content[0].text;
+      options.onPayload({model:model.id, input:[]});
+      options.onProviderStreamEvent({type:'response.completed', response:{status:'completed',
+        output:[{type:'compaction', encrypted_content:'fixture'}]}});
+      return {result:async () => ({stopReason:'stop'})};
+    }}};
+  const payload = {model:model.id, prompt_cache_key:'one',
+    input:[{type:'custom_tool_call_output', call_id:'call_test', output:reference}]};
+  hooks.before_provider_request({payload}, ctx);
+  const event = {signal:new AbortController().signal, preparation:{tokensBefore:4500}, branchEntries:[]};
+  const compacted = await hooks.session_before_compact(event, ctx);
+  assert.ok(compacted?.compaction);
+  assert.equal(output, reference);
+  assert.equal(result.content[0].text, original);
+});

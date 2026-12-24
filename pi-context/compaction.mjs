@@ -146,8 +146,9 @@ function packedOutputs(input) {
   if (!Array.isArray(input)) return;
   const references = new Map();
   for (const item of input) {
-    if (item?.type !== 'function_call_output' || typeof item.output !== 'string' ||
-        item.output.length > 4096 || !item.output.startsWith('[large tool result replaced ')) continue;
+    if (item?.type !== 'function_call_output' && item?.type !== 'custom_tool_call_output') continue;
+    if (typeof item.output !== 'string' || item.output.length > 4096 ||
+        !item.output.startsWith('[large tool result replaced ')) continue;
     const id = item.output.match(/\nid: (obs_[a-f0-9]{24})\n/)?.[1];
     if (id && item.output.includes('retrieve: call obs_recall ')) {
       references.set(item.call_id, {id, text:item.output});
